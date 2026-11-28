@@ -1,3 +1,15 @@
+// ── Memory guard: Node's default heap (~256MB) is too small once the users tree grows.
+// Relaunch once with a bigger heap (override with HEAP_MB env). Fixes "heap out of memory" crash loop.
+if (!process.env.__BIEXC_HEAP && !process.execArgv.some(a => a.includes('max-old-space-size'))) {
+  const { spawn } = require('child_process');
+  const mb = String(parseInt(process.env.HEAP_MB, 10) || 440);
+  const child = spawn(process.execPath, [`--max-old-space-size=${mb}`, ...process.execArgv, ...process.argv.slice(1)],
+    { stdio: 'inherit', env: { ...process.env, __BIEXC_HEAP: '1' } });
+  const fwd = sig => { try { child.kill(sig); } catch {} };
+  process.on('SIGTERM', () => fwd('SIGTERM')); process.on('SIGINT', () => fwd('SIGINT'));
+  child.on('exit', (code, sig) => process.exit(code ?? (sig ? 1 : 0)));
+  return;
+}
 // ════════════════════════════════════════════════════════════════════
 // BIEXC — P2P + Trading Terminal Backend v5.0 (one-tap safe, KYC-locked P2P, tested)
 //
@@ -1976,9 +1988,14 @@ if (db) {
     await evaluateBonus(snap.key, v);
     await evaluatePromos(snap.key, v).catch(e => log('PROMO', e.message));
   });
-  db.ref('users').on('child_added', async (snap) => {
+  // Startup fires child_added for EVERY user at once; run them a few at a time so memory stays flat.
+  const USR_Q = []; let usrRun = 0;
+  const usrNext = () => { while (usrRun < 4 && USR_Q.length) { const j = USR_Q.shift(); usrRun++; j().catch(e => log('ERR', `user ${e.message}`)).finally(() => { usrRun--; setImmediate(usrNext); }); } };
+  db.ref('users').on('child_added', (snap) => { USR_Q.push(() => onUserAdded(snap.key)); usrNext(); });
+  async function onUserAdded(key) {
     if (!(await amIActive())) return;
-    const v = snap.val() || {};
+    const snap = { key, val: () => null };
+    let v = {}; try { v = (await db.ref(`users/${key}`).once('value')).val() || {}; } catch { return; }
     ensureUid(snap.key, v).catch(e => log('ERR', `uid ${e.message}`));
     if (v.support) supQueue(snap.key);
     await migrateLegacyBalanceOnce(snap.key, v);
@@ -1987,7 +2004,7 @@ if (db) {
     await alertNewUser(snap.key, v).catch(e => log('ERR', `newuser ${e.message}`));
     await evaluateBonus(snap.key, v);
     await evaluatePromos(snap.key, v).catch(e => log('PROMO', e.message));
-  });
+  }
 }
 
 // ════════════════════════════════════════════════════════════════════
