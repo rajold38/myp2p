@@ -193,8 +193,8 @@ const fmtNum = (n) => r8(n).toLocaleString('en-US', { maximumFractionDigits: 8 }
 
 /** card('📥 TITLE', [['UID','ABC'], 'plain line'], 'footer') */
 function card(title, rows = [], foot = '') {
-  const body = rows.map(r => Array.isArray(r) ? `${r[0]}  ›  *${r[1]}*` : String(r));
-  return [`*${title}*`, LINE, ...body, LINE, foot || `🕒 ${nowIST()} IST`].join('\n');
+  const body = rows.filter(r => r != null && r !== false).map(r => Array.isArray(r) ? `${r[0]}  ›  *${r[1]}*` : String(r));
+  return [`*${title}*`, LINE, ...body, '', foot || `🕒 ${nowIST()} IST`].join('\n').replace(/\n{3,}/g, '\n\n');
 }
 const ok  = (title, rows) => card(`✅ ${title}`, rows);
 const bad = (msg) => `❌ ${msg}`;
@@ -608,8 +608,19 @@ async function tgFetch(endpoint, body) {
     return data;
   } catch (e) { log('TG', `fetch err ${endpoint}: ${e.message}`); return { ok: false, error: e.message }; }
 }
-const tgSend   = (text, extra={}) => tgFetch('sendMessage', { chat_id: TG_CHAT, text, parse_mode: 'Markdown', ...extra });
-const tgEdit   = (msgId, text, extra={}) => tgFetch('editMessageText', { chat_id: TG_CHAT, message_id: msgId, text, parse_mode: 'Markdown', ...extra });
+/** Old Markdown text → clean HTML (bold, tap-to-copy code), so every screen gets the same look. */
+function md2html(t) {
+  return hEsc(t)
+    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+    .replace(/\*([^*\n]+)\*/g, '<b>$1</b>')
+    .replace(/^(┈+)$/gm, '<code>$1</code>');
+}
+function upgradeMd(body) {
+  if (body.parse_mode !== 'Markdown' || typeof body.text !== 'string') return body;
+  return { ...body, text: md2html(body.text), parse_mode: 'HTML', disable_web_page_preview: true };
+}
+const tgSend   = (text, extra={}) => tgFetch('sendMessage', upgradeMd({ chat_id: TG_CHAT, text, parse_mode: 'Markdown', ...extra }));
+const tgEdit   = (msgId, text, extra={}) => tgFetch('editMessageText', upgradeMd({ chat_id: TG_CHAT, message_id: msgId, text, parse_mode: 'Markdown', ...extra }));
 const tgAnswer = (cbId, text, alert = false) => tgFetch('answerCallbackQuery', { callback_query_id: cbId, text, show_alert: !!alert });
 const tgSendH  = (text, extra={}) => tgFetch('sendMessage', { chat_id: TG_CHAT, text, parse_mode: 'HTML', disable_web_page_preview: true, ...extra });
 const tgEditH  = (msgId, text, extra={}) => tgFetch('editMessageText', { chat_id: TG_CHAT, message_id: msgId, text, parse_mode: 'HTML', disable_web_page_preview: true, ...extra });
@@ -638,8 +649,8 @@ async function tgFetchSup(endpoint, body) {
     return data;
   } catch (e) { log('TG', `fetch err ${endpoint}: ${e.message}`); return { ok: false, error: e.message }; }
 }
-const tgSendSup   = (text, extra={}) => tgFetchSup('sendMessage', { chat_id: TG_CHAT_SUPPORT, text, parse_mode: 'Markdown', ...extra });
-const tgEditSup   = (msgId, text, extra={}) => tgFetchSup('editMessageText', { chat_id: TG_CHAT_SUPPORT, message_id: msgId, text, parse_mode: 'Markdown', ...extra });
+const tgSendSup   = (text, extra={}) => tgFetchSup('sendMessage', upgradeMd({ chat_id: TG_CHAT_SUPPORT, text, parse_mode: 'Markdown', ...extra }));
+const tgEditSup   = (msgId, text, extra={}) => tgFetchSup('editMessageText', upgradeMd({ chat_id: TG_CHAT_SUPPORT, message_id: msgId, text, parse_mode: 'Markdown', ...extra }));
 const tgAnswerSup = (cbId, text, alert = false) => tgFetchSup('answerCallbackQuery', { callback_query_id: cbId, text, show_alert: !!alert });
 const tgReactSup  = (msgId, emoji = '👍') => tgFetchSup('setMessageReaction', { chat_id: TG_CHAT_SUPPORT, message_id: msgId, reaction: [{ type: 'emoji', emoji }] });
 
@@ -2241,23 +2252,70 @@ async function getP2PSettings(fresh = false) {
 }
 /** Hour in India (0-23). */
 function istHour(ts = Date.now()) { return new Date(ts + 5.5 * 3600e3).getUTCHours(); }
+/** Small HTML helpers for the detailed screens. */
+const hSec = (t) => `\n<b>${hEsc(t)}</b>`;
+const hRow = (label, val) => `${label}  ›  <b>${val}</b>`;
+const inr = (n) => `₹${hEsc((+n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 }))}`;
+
+async function p2pLiveStats() {
+  const out = { active: 0, buy: 0, sell: 0, paid: 0, todayDone: 0, todayUsdt: 0, todayInr: 0 };
+  try {
+    const from = istDayStart();
+    const snap = await db.ref('users').once('value');
+    snap.forEach(c => {
+      const u = c.val() || {};
+      for (const o of Object.values(u.orders || {})) {
+        const st = String(o?.status || '').toLowerCase();
+        if (!o || ['completed', 'cancelled', 'canceled'].includes(st)) continue;
+        out.active++;
+        if (/sell/i.test(o.type || o.side || '')) out.sell++; else out.buy++;
+        if (/paid/.test(st)) out.paid++;
+      }
+      for (const h of Object.values(u.history || {})) {
+        const t = String(h?.type || '').toUpperCase();
+        if ((t === 'BUY' || t === 'SELL') && (h.ts || 0) >= from && h.status === 'COMPLETED') {
+          out.todayDone++; out.todayUsdt += r8(h.amt); out.todayInr += r8(h.inr || h.fiat || 0);
+        }
+      }
+    });
+  } catch (e) { log('P2P', `live stats err ${e.message}`); }
+  return out;
+}
+
 async function sendP2PRates() {
   const s = await getP2PSettings(true);
-  return tgSend(card('💱 P2P RATES', [
-    ['🟢 BUY start', `₹${s.buyMin}`], ['🟢 BUY end', `₹${s.buyMax}`],
-    ['🔴 SELL start', `₹${s.sellMin}`], ['🔴 SELL end', `₹${s.sellMax}`],
-    ['🟢 BUY min limit', `₹${s.buyLimMin} – ₹${s.buyLimMax}`], ['🔴 SELL min limit', `₹${s.sellLimMin} – ₹${s.sellLimMax}`],
-    ['🌙 Night mode (1–5 AM IST)', s.nightOn !== false ? 'ON · only 2–3 ads' : 'OFF'],
-    'Tap a value to change it 👇',
-  ]), { reply_markup: { inline_keyboard: [
-    [{ text: 'BUY start', callback_data: 'p2pr_buyMin' }, { text: 'BUY end', callback_data: 'p2pr_buyMax' }],
-    [{ text: 'SELL start', callback_data: 'p2pr_sellMin' }, { text: 'SELL end', callback_data: 'p2pr_sellMax' }],
-    [{ text: 'BUY min-limit start', callback_data: 'p2pr_buyLimMin' }, { text: 'BUY min-limit end', callback_data: 'p2pr_buyLimMax' }],
-    [{ text: 'SELL min-limit start', callback_data: 'p2pr_sellLimMin' }, { text: 'SELL min-limit end', callback_data: 'p2pr_sellLimMax' }],
-    [{ text: s.nightOn !== false ? '🌙 Night mode: ON' : '🌙 Night mode: OFF', callback_data: 'p2pr_night' }],
-    [{ text: '🔄 Refresh P2P list now', callback_data: 'p2pr_refresh' }],
-    [{ text: '♻️ Reset all to default', callback_data: 'p2pr_reset' }],
-    [{ text: '🏠 Menu', callback_data: 'menu_home' }],
+  const L = await p2pLiveStats();
+  const hr = istHour();
+  const nightOn = s.nightOn !== false;
+  const nightNow = nightOn && hr >= 1 && hr < 5;
+  const mid = (a, b) => ((+a || 0) + (+b || 0)) / 2;
+  const spread = mid(s.sellMin, s.sellMax) - mid(s.buyMin, s.buyMax);
+  const rows = [
+    hSec('🟢 BUY  (user buys USDT)'),
+    hRow('Price range', `${inr(s.buyMin)} – ${inr(s.buyMax)}`),
+    hRow('Order limit', `${inr(s.buyLimMin)} – ${inr(s.buyLimMax)}`),
+    hSec('🔴 SELL  (user sells USDT)'),
+    hRow('Price range', `${inr(s.sellMin)} – ${inr(s.sellMax)}`),
+    hRow('Order limit', `${inr(s.sellLimMin)} – ${inr(s.sellLimMax)}`),
+    hSec('📈 Margin'),
+    hRow('Avg spread', `${inr(spread)} / USDT`),
+    spread <= 0 ? '⚠️ <i>SELL price is not above BUY price — check rates</i>' : null,
+    hSec('🌙 Night mode  (1–5 AM IST)'),
+    hRow('Setting', nightOn ? 'ON · only 2–3 ads' : 'OFF'),
+    hRow('Right now', nightNow ? '🌙 Night list live' : '☀️ Full list live'),
+    hSec('🔄 Live orders'),
+    hRow('Open', `${L.active}  <i>(🟢 ${L.buy} buy · 🔴 ${L.sell} sell)</i>`),
+    hRow('Marked paid', L.paid),
+    hRow('Completed today', `${L.todayDone} · ${hEsc(fmtNum(L.todayUsdt))} USDT`),
+    '', '<i>Tap a value below to change it 👇</i>',
+  ];
+  return tgSendH(hcard('💱 P2P RATES', rows), { reply_markup: { inline_keyboard: [
+    [{ text: `🟢 Buy from ₹${s.buyMin}`, callback_data: 'p2pr_buyMin' }, { text: `🟢 Buy to ₹${s.buyMax}`, callback_data: 'p2pr_buyMax' }],
+    [{ text: `🔴 Sell from ₹${s.sellMin}`, callback_data: 'p2pr_sellMin' }, { text: `🔴 Sell to ₹${s.sellMax}`, callback_data: 'p2pr_sellMax' }],
+    [{ text: `🟢 Limit min ₹${s.buyLimMin}`, callback_data: 'p2pr_buyLimMin' }, { text: `🟢 Limit max ₹${s.buyLimMax}`, callback_data: 'p2pr_buyLimMax' }],
+    [{ text: `🔴 Limit min ₹${s.sellLimMin}`, callback_data: 'p2pr_sellLimMin' }, { text: `🔴 Limit max ₹${s.sellLimMax}`, callback_data: 'p2pr_sellLimMax' }],
+    [{ text: nightOn ? '🌙 Night mode · ON' : '🌙 Night mode · OFF', callback_data: 'p2pr_night' }, { text: '🔄 Refresh list', callback_data: 'p2pr_refresh' }],
+    [{ text: '♻️ Reset defaults', callback_data: 'p2pr_reset' }, { text: '🏠 Menu', callback_data: 'menu_home' }],
   ] } });
 }
 async function userLimitsInfo(fuid) {
@@ -2454,77 +2512,80 @@ async function sendUserDetailCard(cb, uid) {
   const u = found.user;
   await migrateLegacyBalanceOnce(found.fuid, u);
   warnIfLegacyMismatch(uid, u);
+  const lim = await userLimitsInfo(found.fuid);
+  const when = (t) => t ? new Date(t).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
 
-  const balances = u.balances || {};
-  const balLines = Object.entries(balances)
-    .map(([c, v]) => [c, r8(v)])
-    .filter(([, v]) => v > 0)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 8)
-    .map(([c, v]) => `   • ${c}: *${fmtNum(v)}*`);
+  const bals = Object.entries(u.balances || {}).map(([c, v]) => [c, r8(v)]).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+  const balLines = bals.slice(0, 10).map(([c, v]) => `   ${hEsc(c.padEnd(6, ' '))} <b>${hEsc(fmtNum(v))}</b>`);
 
-  const histSnap = await db.ref(`users/${found.fuid}/history`).once('value');
-  const histArr = [];
-  histSnap.forEach(c => histArr.push(c.val() || {}));
-  histArr.sort((a, b) => (b.ts || 0) - (a.ts || 0));
-  const last3 = histArr.slice(0, 3).map(h => {
+  const hist = Object.values(u.history || {}).filter(Boolean).sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  let dep = 0, wit = 0, buy = 0, sell = 0, nBuy = 0, nSell = 0;
+  for (const h of hist) {
+    if (h.status !== 'COMPLETED') continue;
+    const t = String(h.type || '').toUpperCase();
+    if (/DEPOSIT/.test(t)) dep += r8(h.amt);
+    else if (/WITHDRAW/.test(t)) wit += r8(h.amt);
+    else if (t === 'BUY') { buy += r8(h.amt); nBuy++; }
+    else if (t === 'SELL') { sell += r8(h.amt); nSell++; }
+  }
+  const ico = (st) => st === 'COMPLETED' ? '✅' : st === 'REJECTED' ? '❌' : st === 'CANCELLED' ? '🚫' : '⏳';
+  const recent = hist.slice(0, 5).map(h => {
     const sign = /WITHDRAW|DEBIT|CONVERT_OUT|SELL/i.test(h.type || '') ? '−' : '+';
-    const ico = h.status === 'COMPLETED' ? '✅' : h.status === 'REJECTED' ? '❌' : h.status === 'CANCELLED' ? '🚫' : '⏳';
-    return `   ${ico} ${h.type || '—'}  ${sign}${fmtNum(h.amt)} ${h.coin || 'USDT'}`;
+    const d = h.ts ? new Date(h.ts).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+    return `   ${ico(h.status)} <b>${hEsc(h.type || '—')}</b> ${sign}${hEsc(fmtNum(h.amt))} ${hEsc(h.coin || 'USDT')}  <i>${hEsc(d)}</i>`;
   });
+  const openOrders = Object.entries(u.orders || {}).filter(([, o]) => o && !['completed', 'cancelled', 'canceled'].includes(String(o.status || '').toLowerCase()));
+  const orderLines = openOrders.slice(0, 5).map(([oid, o]) => `   🔄 ${hCode(oid)} · ${hEsc(o.type || o.side || 'P2P')} · ${hEsc(o.usdt || '?')} USDT · <i>${hEsc(o.status)}</i>`);
+
+  const p2pState = lim.p2pBlocked ? '⛔ Blocked (Buy + Sell)'
+    : (lim.p2pBlockBuy || lim.p2pBlockSell) ? `⚠️ ${[lim.p2pBlockBuy && 'Buy', lim.p2pBlockSell && 'Sell'].filter(Boolean).join(' + ')} blocked`
+    : kycAllowsTrade(u) ? '✅ Allowed' : '🪪 Needs KYC Level 2';
+  const ref = u.referral?.by ? `${hCode(u.referral.byUid || '—')} ${hEsc(u.referral.byName || '')}${u.referral.rewarded ? ' · paid ✅' : ''}` : '—';
+  const mw = r8(u.limits?.minWithdraw) > 0 ? `$${r8(u.limits.minWithdraw)}` : `$${isReferred(u) ? '20 <i>(referral default)</i>' : '10 <i>(default)</i>'}`;
 
   const rows = [
-    ['👤 UID', `\`${u.uid || '—'}\``],
-    ['📛 Name', u.name || '—'],
-    ['📧 Email', u.email || '—'],
-    ['📱 Phone', u.phone || '—'],
-    ['🔑 Status', u.banned ? '🚫 BANNED' : '✅ Active'],
-    ['📝 KYC', kycInfo(u).label],
-    ['🎁 Refer code', u.refer?.code ? `\`${u.refer.code}\`` : '—'],
-    ['🤝 Referred by', u.referral?.by ? `\`${u.referral.byUid || '—'}\` ${u.referral.byName || ''}${u.referral.rewarded ? ' · paid ✅' : ''}` : '—'],
-    ['👥 Invited', `${Object.keys(u.refer?.invites || {}).length} · earned ${fmtNum(u.refer?.earned || 0)} USDT`],
-    ['💸 Min withdraw', `$${r8(u.limits?.minWithdraw) > 0 ? r8(u.limits.minWithdraw) : (isReferred(u) ? '20 (referral default)' : 10)}`],
-    ['⛔ P2P status', u.limits?.p2pBlocked ? 'BLOCKED (Buy+Sell)' : (u.limits?.p2pBlockBuy || u.limits?.p2pBlockSell) ? `Partial: ${[u.limits?.p2pBlockBuy && 'Buy', u.limits?.p2pBlockSell && 'Sell'].filter(Boolean).join(' + ')} blocked` : 'Allowed'],
-    ['🔢 P2P daily limit', r8(u.limits?.p2pDaily) > 0 ? `${r8(u.limits.p2pDaily)} / day` : 'Unlimited'],
-    ['📅 Joined', u.createdAt ? new Date(u.createdAt).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' }) : '—'],
-    '', '💰 *Balances*', ...(balLines.length ? balLines : ['   (empty)']),
-    '', '📊 *Last 3 transactions*', ...(last3.length ? last3 : ['   (none)']),
+    `${u.banned ? '🚫 <b>BANNED</b>' : '🟢 <b>Active</b>'}  ·  ${hEsc(kycInfo(u).label)}`,
+    hSec('👤 Profile'),
+    hRow('UID', hCode(u.uid || uid)),
+    hRow('Name', hEsc(u.name || '—')),
+    hRow('Email', u.email ? hCode(u.email) : '—'),
+    hRow('Phone', u.phone ? hCode(u.phone) : '—'),
+    hRow('Joined', hEsc(when(u.createdAt))),
+    u.lastLogin || u.lastSeen ? hRow('Last seen', hEsc(when(u.lastLogin || u.lastSeen))) : null,
+    hSec('💰 Balances'),
+    ...(balLines.length ? balLines : ['   <i>empty</i>']),
+    hSec('📊 Lifetime'),
+    hRow('Deposited', `${hEsc(fmtNum(dep))} USDT`),
+    hRow('Withdrawn', `${hEsc(fmtNum(wit))} USDT`),
+    hRow('P2P buy', `${nBuy} · ${hEsc(fmtNum(buy))} USDT`),
+    hRow('P2P sell', `${nSell} · ${hEsc(fmtNum(sell))} USDT`),
+    hSec('🔄 P2P'),
+    hRow('Status', p2pState),
+    hRow('Daily limit', lim.p2pDaily > 0 ? `${lim.usedToday} / ${lim.p2pDaily} used today` : `${lim.usedToday} today · no limit`),
+    hRow('Open orders', openOrders.length),
+    ...orderLines,
+    hRow('Min withdraw', mw),
+    hSec('🎁 Referral'),
+    hRow('Code', u.refer?.code ? hCode(u.refer.code) : '—'),
+    hRow('Referred by', ref),
+    hRow('Invited', `${Object.keys(u.refer?.invites || {}).length} · earned ${hEsc(fmtNum(u.refer?.earned || 0))} USDT`),
+    hSec('🧾 Recent activity'),
+    ...(recent.length ? recent : ['   <i>none yet</i>']),
   ];
 
   const kd = kycInfo(u).done;
+  const L = u.limits || {};
   const buttons = [
-    [{ text: '🔑 Login', callback_data: `userlogin_${uid}` }],
-    [{ text: '➕ Credit', callback_data: `creditgo_${uid}` },
-     { text: '➖ Debit',  callback_data: `debitgo_${uid}` },
-     { text: '🎯 Set bal', callback_data: `setbalgo_${uid}` }],
-    [{ text: '💰 Balances', callback_data: `bal_${uid}` },
-     { text: '📋 History',  callback_data: `history_${uid}` },
-     { text: '🎁 Referrals', callback_data: `refs_${uid}` }],
-    [ kd ? { text: '♻️ Reset KYC', callback_data: `kycrevoke_${uid}` }
-         : { text: '✅ Approve KYC', callback_data: `kycok_${uid}` },
-      { text: '💬 Message', callback_data: `msgprompt_${uid}` }],
-    [{ text: '🪪 KYC details', callback_data: `kycview_${uid}` },
-     { text: '📞 Contact info', callback_data: `kycview_${uid}` }],
-    [ u.banned
-        ? { text: '✅ Unban', callback_data: `unban_${uid}` }
-        : { text: '🚫 Ban',   callback_data: `banask_${uid}` },
-      { text: '🔄 Close P2P', callback_data: `closep2p_${uid}` }],
-    [{ text: '💸 MWithdraw', callback_data: `mwd_${uid}` },
-     { text: '🔢 PLimit', callback_data: `plim_${uid}` }],
-    [ u.limits?.p2pBlockBuy
-        ? { text: '✅ Buy allowed', callback_data: `p2pblkb_${uid}` }
-        : { text: '⛔ Block Buy', callback_data: `p2pblkb_${uid}` },
-      u.limits?.p2pBlockSell
-        ? { text: '✅ Sell allowed', callback_data: `p2pblks_${uid}` }
-        : { text: '⛔ Block Sell', callback_data: `p2pblks_${uid}` },
-      u.limits?.p2pBlocked
-        ? { text: '✅ Both allowed', callback_data: `p2pblk_${uid}` }
-        : { text: '⛔ Block Both', callback_data: `p2pblk_${uid}` }],
-    [{ text: '↻ Refresh', callback_data: `userdetail_${uid}` },
-     { text: '🆔 Other UID', callback_data: 'menu_find' },
-     { text: '🏠 Menu',   callback_data: 'menu_home' }],
+    [{ text: '➕ Credit', callback_data: `creditgo_${uid}` }, { text: '➖ Debit', callback_data: `debitgo_${uid}` }, { text: '🎯 Set balance', callback_data: `setbalgo_${uid}` }],
+    [{ text: '💰 Balances', callback_data: `bal_${uid}` }, { text: '📋 History', callback_data: `history_${uid}` }, { text: '🎁 Referrals', callback_data: `refs_${uid}` }],
+    [{ text: '🪪 KYC & contact', callback_data: `kycview_${uid}` }, kd ? { text: '♻️ Reset KYC', callback_data: `kycrevoke_${uid}` } : { text: '✅ Approve KYC', callback_data: `kycok_${uid}` }],
+    [{ text: L.p2pBlockBuy ? '✅ Allow Buy' : '⛔ Block Buy', callback_data: `p2pblkb_${uid}` }, { text: L.p2pBlockSell ? '✅ Allow Sell' : '⛔ Block Sell', callback_data: `p2pblks_${uid}` }, { text: L.p2pBlocked ? '✅ Allow both' : '⛔ Block both', callback_data: `p2pblk_${uid}` }],
+    [{ text: '🔢 P2P daily limit', callback_data: `plim_${uid}` }, { text: '💸 Min withdraw', callback_data: `mwd_${uid}` }],
+    [{ text: '🔄 Close open P2P', callback_data: `closep2p_${uid}` }, { text: '💬 Message', callback_data: `msgprompt_${uid}` }],
+    [{ text: '🔑 Login as user', callback_data: `userlogin_${uid}` }, u.banned ? { text: '✅ Unban', callback_data: `unban_${uid}` } : { text: '🚫 Ban', callback_data: `banask_${uid}` }],
+    [{ text: '↻ Refresh', callback_data: `userdetail_${uid}` }, { text: '🆔 Other UID', callback_data: 'menu_find' }, { text: '🏠 Menu', callback_data: 'menu_home' }],
   ];
-  await tgSend(card(`👤 USER — ${u.uid || uid}`, rows), { reply_markup: { inline_keyboard: buttons } });
+  await tgSendH(hcard(`👤 USER · ${u.uid || uid}`, rows), { reply_markup: { inline_keyboard: buttons } });
 }
 
 async function sendUserReferrals(uid) {
@@ -2533,31 +2594,36 @@ async function sendUserReferrals(uid) {
   const u = found.user;
   const inv = Object.values(u.refer?.invites || {}).sort((a, b) => (b.ts || 0) - (a.ts || 0));
   const ico = { registered: '🆕', kyc: '🪪', deposited: '💵', rewarded: '✅', expired: '⌛' };
-  const lines = [`🎁 *REFERRALS — ${u.uid || uid}*`, '',
-    `🏷 Code: \`${u.refer?.code || '—'}\``,
-    `👥 Invited: *${inv.length}*  ·  ✅ Paid: *${inv.filter(i => i.status === 'rewarded').length}*`,
-    `💰 Earned: *${fmtNum(u.refer?.earned || 0)} USDT*`,
-    u.referral?.by ? `🤝 Referred by: \`${u.referral.byUid || '—'}\` ${u.referral.byName || ''} · deposit $${fmtNum(u.referral.depositUsd || 0)}${u.referral.rewarded ? ' · paid ✅' : ''}` : '🤝 Referred by: —',
-    '', ...(inv.length ? inv.slice(0, 25).map(i => `${ico[i.status] || '•'} \`${i.uid || '—'}\` ${i.name || ''} · ${i.status} · $${fmtNum(i.deposit || 0)}`) : ['(no invites yet)'])];
-  await tgSend(lines.join('\n'), { reply_markup: { inline_keyboard: [[{ text: '👁 Open user', callback_data: `userdetail_${uid}` }, { text: '🏠 Menu', callback_data: 'menu_home' }]] } });
+  const count = (st) => inv.filter(i => i.status === st).length;
+  const rows = [
+    hRow('Code', u.refer?.code ? hCode(u.refer.code) : '—'),
+    hRow('Earned', `${hEsc(fmtNum(u.refer?.earned || 0))} USDT`),
+    hRow('Referred by', u.referral?.by ? `${hCode(u.referral.byUid || '—')} ${hEsc(u.referral.byName || '')} · dep $${hEsc(fmtNum(u.referral.depositUsd || 0))}${u.referral.rewarded ? ' · paid ✅' : ''}` : '—'),
+    hSec(`👥 Invites · ${inv.length}`),
+    `   🆕 ${count('registered')}   🪪 ${count('kyc')}   💵 ${count('deposited')}   ✅ ${count('rewarded')}   ⌛ ${count('expired')}`,
+    '',
+    ...(inv.length ? inv.slice(0, 25).map(i => `${ico[i.status] || '•'} ${hCode(i.uid || '—')} ${hEsc(i.name || '')} · <i>${hEsc(i.status || '')}</i> · $${hEsc(fmtNum(i.deposit || 0))}`) : ['<i>No invites yet</i>']),
+    inv.length > 25 ? `<i>…and ${inv.length - 25} more</i>` : null,
+  ];
+  await tgSendH(hcard(`🎁 REFERRALS · ${u.uid || uid}`, rows), { reply_markup: { inline_keyboard: [[{ text: '👤 User card', callback_data: `userdetail_${uid}` }, { text: '🏠 Menu', callback_data: 'menu_home' }]] } });
 }
 
 async function sendUserHistory(uid, limit = 15) {
   const found = await findUserByUID(uid);
-  if (!found) { await tgSend(`❌ UID \`${uid}\` not found.`); return; }
+  if (!found) { await tgSend(bad(`UID \`${uid}\` not found.`)); return; }
   const snap = await db.ref(`users/${found.fuid}/history`).once('value');
-  if (!snap.exists()) { await tgSend(`📭 No history for \`${uid}\``); return; }
+  if (!snap.exists()) { await tgSendH(hcard(`📋 HISTORY · ${uid}`, ['<i>No transactions yet</i>']), { reply_markup: { inline_keyboard: [[{ text: '👤 User card', callback_data: `userdetail_${uid}` }]] } }); return; }
   const arr = [];
-  snap.forEach(c => arr.push(c.val()));
+  snap.forEach(c => arr.push(c.val() || {}));
   arr.sort((a, b) => (b.ts || 0) - (a.ts || 0));
   const items = arr.slice(0, limit).map(h => {
     const sign = /WITHDRAW|DEBIT|CONVERT_OUT|SELL/i.test(h.type || '') ? '−' : '+';
     const ico = h.status === 'COMPLETED' ? '✅' : h.status === 'REJECTED' ? '❌' : h.status === 'CANCELLED' ? '🚫' : '⏳';
-    const d = h.date || (h.ts ? new Date(h.ts).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) : '');
-    const net = h.network ? ` · ${h.network}` : '';
-    return `${ico} *${h.type || '—'}*  ${sign}${fmtNum(h.amt)} ${h.coin || 'USDT'}${net}\n    ${d}`;
+    const d = h.ts ? new Date(h.ts).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : (h.date || '');
+    const extra = [h.network, h.inr ? `₹${h.inr}` : null, h.orderId ? `#${h.orderId}` : null].filter(Boolean).map(hEsc).join(' · ');
+    return `${ico} <b>${hEsc(h.type || '—')}</b>  ${sign}${hEsc(fmtNum(h.amt))} ${hEsc(h.coin || 'USDT')}\n     <i>${hEsc(d)}${extra ? ' · ' + extra : ''}</i>`;
   });
-  await tgSend(card(`📋 HISTORY — ${uid}`, [[`Showing`, `last ${items.length}`], '', ...items]),
+  await tgSendH(hcard(`📋 HISTORY · ${uid}`, [`<i>Latest ${items.length} of ${arr.length}</i>`, '', ...items]),
     { reply_markup: { inline_keyboard: [[{ text: '👤 User card', callback_data: `userdetail_${uid}` }, { text: '🏠 Menu', callback_data: 'menu_home' }]] } });
 }
 
@@ -2811,7 +2877,7 @@ async function alertNewUser(fuid, u) {
 }
 async function handleTrades() {
   const snap = await db.ref('users').once('value');
-  const lines = ['📊 *ALL PENDING / ONGOING TRADES*\n'];
+  const lines = ['*📊 PENDING & LIVE TRADES*', LINE];
   let count = 0;
   snap.forEach(child => {
     const u = child.val(); if (!u) return;
@@ -2963,8 +3029,9 @@ async function handleBalances(uid) {
     .map(([c,v]) => ({ c, v: r8(v) }))
     .filter(x => x.v > 0)
     .sort((a,b) => b.v - a.v)
-    .map(x => `   • ${x.c}: *${x.v}*`);
-  await tgSend(`💰 *${found.user.uid} BALANCES*\n\n${lines.length ? lines.join('\n') : '(empty)'}`);
+    .map(x => `   ${hEsc(x.c.padEnd(6, ' '))} <b>${hEsc(fmtNum(x.v))}</b>`);
+  await tgSendH(hcard(`💰 BALANCES · ${found.user.uid || uid}`, lines.length ? lines : ['<i>empty</i>']),
+    { reply_markup: { inline_keyboard: [[{ text: '➕ Credit', callback_data: `creditgo_${uid}` }, { text: '➖ Debit', callback_data: `debitgo_${uid}` }], [{ text: '👤 User card', callback_data: `userdetail_${uid}` }, { text: '🏠 Menu', callback_data: 'menu_home' }]] } });
 }
 
 async function handleConvert(uid, from, to, amt) {
