@@ -1,15 +1,3 @@
-// ── Memory guard: Node's default heap (~256MB) is too small once the users tree grows.
-// Relaunch once with a bigger heap (override with HEAP_MB env). Fixes "heap out of memory" crash loop.
-if (!process.env.__BIEXC_HEAP && !process.execArgv.some(a => a.includes('max-old-space-size'))) {
-  const { spawn } = require('child_process');
-  const mb = String(parseInt(process.env.HEAP_MB, 10) || 440);
-  const child = spawn(process.execPath, [`--max-old-space-size=${mb}`, ...process.execArgv, ...process.argv.slice(1)],
-    { stdio: 'inherit', env: { ...process.env, __BIEXC_HEAP: '1' } });
-  const fwd = sig => { try { child.kill(sig); } catch {} };
-  process.on('SIGTERM', () => fwd('SIGTERM')); process.on('SIGINT', () => fwd('SIGINT'));
-  child.on('exit', (code, sig) => process.exit(code ?? (sig ? 1 : 0)));
-  return;
-}
 // ════════════════════════════════════════════════════════════════════
 // BIEXC — P2P + Trading Terminal Backend v5.0 (one-tap safe, KYC-locked P2P, tested)
 //
@@ -1988,14 +1976,9 @@ if (db) {
     await evaluateBonus(snap.key, v);
     await evaluatePromos(snap.key, v).catch(e => log('PROMO', e.message));
   });
-  // Startup fires child_added for EVERY user at once; run them a few at a time so memory stays flat.
-  const USR_Q = []; let usrRun = 0;
-  const usrNext = () => { while (usrRun < 4 && USR_Q.length) { const j = USR_Q.shift(); usrRun++; j().catch(e => log('ERR', `user ${e.message}`)).finally(() => { usrRun--; setImmediate(usrNext); }); } };
-  db.ref('users').on('child_added', (snap) => { USR_Q.push(() => onUserAdded(snap.key)); usrNext(); });
-  async function onUserAdded(key) {
+  db.ref('users').on('child_added', async (snap) => {
     if (!(await amIActive())) return;
-    const snap = { key, val: () => null };
-    let v = {}; try { v = (await db.ref(`users/${key}`).once('value')).val() || {}; } catch { return; }
+    const v = snap.val() || {};
     ensureUid(snap.key, v).catch(e => log('ERR', `uid ${e.message}`));
     if (v.support) supQueue(snap.key);
     await migrateLegacyBalanceOnce(snap.key, v);
@@ -2004,7 +1987,7 @@ if (db) {
     await alertNewUser(snap.key, v).catch(e => log('ERR', `newuser ${e.message}`));
     await evaluateBonus(snap.key, v);
     await evaluatePromos(snap.key, v).catch(e => log('PROMO', e.message));
-  }
+  });
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -2273,15 +2256,8 @@ async function handleCallback(cb, upd = null) {
     const lbl = { buyMin: 'BUY rate start', buyMax: 'BUY rate end', sellMin: 'SELL rate start', sellMax: 'SELL rate end', buyLimMin: 'BUY minimum-limit start', buyLimMax: 'BUY minimum-limit end', sellLimMin: 'SELL minimum-limit start', sellLimMax: 'SELL minimum-limit end' }[m[1]];
     return tgSend(`✏️ Send the new *${lbl}* in ₹, e.g. \`${/Lim/.test(m[1]) ? '2500' : '97.50'}\``, { reply_markup: cancelKb });
   }
-  if (data === 'p2pr_refresh') {
-    const cur = await getP2PSettings(true);
-    await db.ref('settings/p2p').update({ listRev: (Number(cur.listRev) || 0) + 1, listStart: Date.now() });
-    P2P_CACHE.at = 0;
-    await tgAnswer(cb.id, '🔄 P2P list refreshed for all users');
-    return sendP2PRates();
-  }
   if (data === 'p2pr_reset') {
-    { const c = await getP2PSettings(true); await db.ref('settings/p2p').set({ ...P2P_DEFAULTS, listRev: (Number(c.listRev) || 0) + 1, listStart: Date.now() }); }
+    await db.ref('settings/p2p').set({ ...P2P_DEFAULTS });
     P2P_CACHE.at = 0;
     await tgAnswer(cb.id, '♻️ Reset done');
     return sendP2PRates();
@@ -2606,7 +2582,6 @@ async function sendP2PRates() {
     [{ text: 'BUY min-limit start', callback_data: 'p2pr_buyLimMin' }, { text: 'BUY min-limit end', callback_data: 'p2pr_buyLimMax' }],
     [{ text: 'SELL min-limit start', callback_data: 'p2pr_sellLimMin' }, { text: 'SELL min-limit end', callback_data: 'p2pr_sellLimMax' }],
     [{ text: s.nightOn !== false ? '🌙 Night mode: ON' : '🌙 Night mode: OFF', callback_data: 'p2pr_night' }],
-    [{ text: '🔄 Refresh P2P list now', callback_data: 'p2pr_refresh' }],
     [{ text: '♻️ Reset all to default', callback_data: 'p2pr_reset' }],
     [{ text: '🏠 Menu', callback_data: 'menu_home' }],
   ] } });
@@ -4075,7 +4050,6 @@ async function p2pAdminReply(msg, text) {
 // The iframe can't talk to Telegram directly (we hold the single poll lock
 // and the bot token is server-only). These endpoints mimic the small subset
 // of the Bot API the iframe uses.
-const P2P_LIST_MS = 12 * 60 * 1000;
 app.get('/api/p2p/config', async (req, res) => {
   try {
     const s = await getP2PSettings();
@@ -4087,10 +4061,6 @@ app.get('/api/p2p/config', async (req, res) => {
       sellLimMin: Math.min(s.sellLimMin, s.sellLimMax), sellLimMax: Math.max(s.sellLimMin, s.sellLimMax),
       night: s.nightOn !== false && h >= 1 && h < 5,
       nightCount: 2 + (new Date().getUTCDate() % 2),
-      // Offer list rotates for everyone together every 12 min (server clock decides)
-      slot: (Number(s.listRev) || 0) * 1000000 + Math.floor((Date.now() - (Number(s.listStart) || 0)) / P2P_LIST_MS),
-      nextAt: (Number(s.listStart) || 0) + (Math.floor((Date.now() - (Number(s.listStart) || 0)) / P2P_LIST_MS) + 1) * P2P_LIST_MS,
-      serverNow: Date.now(),
     };
     const fuid = String(req.query.fuid || '').replace(/[^A-Za-z0-9_-]/g, '');
     if (fuid) Object.assign(out, await userLimitsInfo(fuid));
