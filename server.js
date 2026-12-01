@@ -801,6 +801,108 @@ async function maybeSendButtons(fuid, type, req, cbId) {
   }
 }
 
+
+// ════════════════════════════════════════════════════════════════════
+// IN-APP TRANSFER — user → user by BIEXC UID. No admin approval.
+// The app only writes users/{fuid}/pendingReqs/xfer/{cbId} + a PENDING
+// TRANSFER_OUT history row. The server does the debit (balance checked
+// here, never trusted from the client), credits the receiver and writes
+// TRANSFER_IN on the receiver's history. transfers/{cbId} keeps it idempotent.
+// ════════════════════════════════════════════════════════════════════
+const XFER_MIN = parseFloat(process.env.XFER_MIN || '1');
+const XFER_BUSY = new Set();
+const maskName = (n) => { const s = String(n || '').trim(); if (!s) return 'BIEXC user'; return s.length <= 2 ? s[0] + '*' : s.slice(0, 2) + '***' + s.slice(-1); };
+async function xferFinishSender(fuid, cbId, hid, patch) {
+  await db.ref(`users/${fuid}`).transaction(cur => {
+    if (!cur) return cur;
+    const pr = { ...(cur.pendingReqs || {}) }, x = { ...(pr.xfer || {}) }; delete x[cbId]; pr.xfer = x;
+    const h = { ...(cur.history || {}) }; if (hid && h[hid]) h[hid] = { ...h[hid], ...patch, resolvedAt: Date.now() };
+    return { ...cur, pendingReqs: pr, history: h };
+  });
+}
+async function settleTransfer(fuid, cbId, req) {
+  const hid = String(req.hid || ('h_xout_' + cbId));
+  const claim = await db.ref(`transfers/${cbId}`).transaction(cur => cur ? undefined : { from: fuid, ts: Date.now(), status: 'processing' });
+  if (!claim.committed) {
+    const ex = (await db.ref(`transfers/${cbId}`).once('value')).val() || {};
+    if (ex.status === 'done' || ex.status === 'rejected') await xferFinishSender(fuid, cbId, null, {}).catch(() => {});
+    return;
+  }
+  const reject = async (why) => {
+    await xferFinishSender(fuid, cbId, hid, { status: 'REJECTED', reason: why });
+    await db.ref(`transfers/${cbId}`).update({ status: 'rejected', reason: why, doneAt: Date.now() });
+    await pushNotif(fuid, { title: 'Transfer failed', body: why, type: 'TRANSFER' });
+    log('XFER', `rejected ${cbId}: ${why}`);
+  };
+  const amt = r8(req.amt), coin = 'USDT';
+  if (!(amt > 0) || !Number.isFinite(amt)) return reject('Invalid amount');
+  if (amt < XFER_MIN) return reject(`Minimum transfer is ${XFER_MIN} USDT`);
+  const toUid = String(req.toUid || '').trim().toUpperCase();
+  if (!/^[A-Z0-9]{4,40}$/.test(toUid)) return reject('Invalid recipient UID');
+  let to = null;
+  try { const idx = (await db.ref(`uidIndex/${toUid}`).once('value')).val(); if (idx) { const u = (await db.ref(`users/${idx}`).once('value')).val(); if (u) to = { fuid: idx, user: u }; } } catch (e) {}
+  if (!to) { try { const s = await db.ref('users').orderByChild('uid').equalTo(toUid).once('value'); if (s.exists()) { const v = s.val(), k = Object.keys(v)[0]; to = { fuid: k, user: v[k] }; } } catch (e) {} }
+  if (!to) return reject('Recipient UID not found');
+  if (to.fuid === fuid) return reject('You cannot transfer to yourself');
+
+  // 1) Debit sender (server-checked balance, minus futures margin in use) and close the request atomically.
+  let fromUser = null, failWhy = 'Request already processed';
+  const toName = maskName(to.user.name);
+  const deb = await db.ref(`users/${fuid}`).transaction(cur => {
+    if (!cur) return cur;
+    if (!cur.pendingReqs?.xfer?.[cbId]) { failWhy = 'Request already processed'; return; }
+    const old = r8(cur.balances?.USDT ?? cur.balance ?? 0);
+    const margin = Object.values(cur.paperState?.positions || {}).reduce((n, p) => n + (Number(p?.margin) || 0), 0);
+    if (old - margin + 1e-9 < amt) { failWhy = 'Insufficient balance'; return; }
+    const next = r8(old - amt);
+    const pr = { ...(cur.pendingReqs || {}) }, x = { ...(pr.xfer || {}) }; delete x[cbId]; pr.xfer = x;
+    const h = { ...(cur.history || {}) };
+    h[hid] = { ...(h[hid] || {}), hid, cbId, type: 'TRANSFER_OUT', mode: 'INAPP', coin, amt, toUid, toName, status: 'COMPLETED', ts: h[hid]?.ts || req.ts || Date.now(), resolvedAt: Date.now(), note: req.note ? String(req.note).slice(0, 80) : '' };
+    return { ...cur, balances: { ...(cur.balances || {}), USDT: next }, balance: next, pendingReqs: pr, history: h };
+  });
+  if (!deb.committed) return reject(failWhy);
+  fromUser = deb.snapshot.val() || {};
+  const fromUid = shownUID(fuid, fromUser);
+  await db.ref(`transfers/${cbId}`).update({ status: 'debited', to: to.fuid, amt });
+
+  // 2) Credit receiver. If it fails, refund the sender.
+  const inHid = 'h_xin_' + cbId;
+  let ok = false;
+  try {
+    const cr = await db.ref(`users/${to.fuid}`).transaction(cur => {
+      if (!cur) return cur;
+      if (cur.history?.[inHid]) return cur;
+      const next = r8(r8(cur.balances?.USDT ?? cur.balance ?? 0) + amt);
+      return { ...cur, balances: { ...(cur.balances || {}), USDT: next }, balance: next,
+        history: { ...(cur.history || {}), [inHid]: { hid: inHid, cbId, type: 'TRANSFER_IN', mode: 'INAPP', coin, amt, fromUid, fromName: maskName(fromUser.name), status: 'COMPLETED', ts: Date.now(), note: req.note ? String(req.note).slice(0, 80) : '' } } };
+    });
+    ok = cr.committed && !!cr.snapshot.val()?.history?.[inHid];
+  } catch (e) { log('XFER', `credit err ${e.message}`); }
+  if (!ok) {
+    await db.ref(`users/${fuid}`).transaction(cur => {
+      if (!cur) return cur;
+      const next = r8(r8(cur.balances?.USDT ?? 0) + amt);
+      const h = { ...(cur.history || {}) }; if (h[hid]) h[hid] = { ...h[hid], status: 'REJECTED', reason: 'Refunded — recipient could not be credited' };
+      return { ...cur, balances: { ...(cur.balances || {}), USDT: next }, balance: next, history: h };
+    });
+    await db.ref(`transfers/${cbId}`).update({ status: 'rejected', reason: 'credit failed, refunded', doneAt: Date.now() });
+    return;
+  }
+  await db.ref(`transfers/${cbId}`).update({ status: 'done', doneAt: Date.now() });
+  await pushNotif(to.fuid, { title: 'Funds received', body: `You received ${fmtNum(amt)} USDT from UID ${fromUid}`, type: 'TRANSFER' });
+  await pushNotif(fuid, { title: 'Transfer sent', body: `${fmtNum(amt)} USDT sent to UID ${toUid}`, type: 'TRANSFER' });
+  log('XFER', `${fromUid} → ${toUid} ${amt} USDT cbId=${cbId}`);
+  tgSendH(hcard('🔁 IN-APP TRANSFER', [`📤 From ${hCode(fromUid)}`, `📥 To ${hCode(toUid)}`, `💵 <b>${hEsc(fmtNum(amt))} USDT</b>`, 'Auto-completed (no approval needed)'])).catch(() => {});
+}
+async function processTransfers(fuid, data) {
+  const map = data?.pendingReqs?.xfer || {};
+  for (const [cbId, req] of Object.entries(map)) {
+    if (!req || typeof req !== 'object' || !/^xfer_[A-Za-z0-9_]{6,60}$/.test(cbId) || XFER_BUSY.has(cbId)) continue;
+    XFER_BUSY.add(cbId);
+    try { await settleTransfer(fuid, cbId, req); } catch (e) { log('ERR', `xfer ${e.message}`); } finally { XFER_BUSY.delete(cbId); }
+  }
+}
+
 async function processPendingMap(fuid, data, cutoff = 0) {
   const reqs = data?.pendingReqs || {};
   for (const type of ['dep', 'wit']) {
@@ -1662,6 +1764,7 @@ if (db) {
     if (v.support) supQueue(snap.key);
     await migrateLegacyBalanceOnce(snap.key, v);
     await processPendingMap(snap.key, v);
+    await processTransfers(snap.key, v).catch(e => log('ERR', `xfer ${e.message}`));
     await maybeForwardKycSubmission(snap.key, v).catch(e => log('ERR', `kyc ${e.message}`));
     if (REF && v.referral?.by && !v.referral.rewarded) await REF.evaluate(snap.key).catch(e => log('ERR', `refer ${e.message}`));
     await evaluateBonus(snap.key, v);
@@ -1678,6 +1781,7 @@ if (db) {
     if (v.support) supQueue(snap.key);
     await migrateLegacyBalanceOnce(snap.key, v);
     await processPendingMap(snap.key, v, BOT_START_TIME - 10_000);
+    await processTransfers(snap.key, v).catch(e => log('ERR', `xfer ${e.message}`));
     await maybeForwardKycSubmission(snap.key, v).catch(e => log('ERR', `kyc ${e.message}`));
     await alertNewUser(snap.key, v).catch(e => log('ERR', `newuser ${e.message}`));
     await evaluateBonus(snap.key, v);
@@ -2530,7 +2634,7 @@ async function sendUserDetailCard(cb, uid) {
   }
   const ico = (st) => st === 'COMPLETED' ? '✅' : st === 'REJECTED' ? '❌' : st === 'CANCELLED' ? '🚫' : '⏳';
   const recent = hist.slice(0, 5).map(h => {
-    const sign = /WITHDRAW|DEBIT|CONVERT_OUT|SELL/i.test(h.type || '') ? '−' : '+';
+    const sign = /WITHDRAW|DEBIT|CONVERT_OUT|TRANSFER_OUT|SELL/i.test(h.type || '') ? '−' : '+';
     const d = h.ts ? new Date(h.ts).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
     return `   ${ico(h.status)} <b>${hEsc(h.type || '—')}</b> ${sign}${hEsc(fmtNum(h.amt))} ${hEsc(h.coin || 'USDT')}  <i>${hEsc(d)}</i>`;
   });
@@ -2617,7 +2721,7 @@ async function sendUserHistory(uid, limit = 15) {
   snap.forEach(c => arr.push(c.val() || {}));
   arr.sort((a, b) => (b.ts || 0) - (a.ts || 0));
   const items = arr.slice(0, limit).map(h => {
-    const sign = /WITHDRAW|DEBIT|CONVERT_OUT|SELL/i.test(h.type || '') ? '−' : '+';
+    const sign = /WITHDRAW|DEBIT|CONVERT_OUT|TRANSFER_OUT|SELL/i.test(h.type || '') ? '−' : '+';
     const ico = h.status === 'COMPLETED' ? '✅' : h.status === 'REJECTED' ? '❌' : h.status === 'CANCELLED' ? '🚫' : '⏳';
     const d = h.ts ? new Date(h.ts).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : (h.date || '');
     const extra = [h.network, h.inr ? `₹${h.inr}` : null, h.orderId ? `#${h.orderId}` : null].filter(Boolean).map(hEsc).join(' · ');
