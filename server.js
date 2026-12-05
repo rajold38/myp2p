@@ -52,6 +52,7 @@ import { mountEmailOtp } from './emailotp.js';
 import { createReferral } from './referral.js';
 import fs from 'fs';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -3686,7 +3687,10 @@ const ADMIN_LOGIN = db ? createAdminLogin({
   appUrl: process.env.ADMIN_LOGIN_APP_URL || process.env.PROMO_APP_URL || 'https://biexc.in/'
 }) : null;
 const app = express();
-app.use(express.json({ limit: '15mb' }));
+// SAFE-FIX: big bodies only where photos are uploaded; everything else is capped at 2 MB.
+const _jsonBig = express.json({ limit: '15mb' });
+const _jsonSmall = express.json({ limit: '2mb' });
+app.use((req, res, next) => (/photo|image|upload|kyc|support/i.test(req.path) ? _jsonBig : _jsonSmall)(req, res, next));
 
 // CORS — allow the Vercel-hosted frontend (or any origin) to reach the proxy
 app.use((req, res, next) => {
@@ -3698,12 +3702,78 @@ app.use((req, res, next) => {
   next();
 });
 
+// ─── SAFE-FIX: basic protection for the open endpoints ───────────────
+// Per-IP request limits (generous, many mobile users share one IP) + a strict
+// limit on the endpoints that send mail / Telegram messages without sign-in.
+const RL_BUCKETS = new Map();
+function rlHit(key, max, windowMs) {
+  const n = Date.now();
+  let b = RL_BUCKETS.get(key);
+  if (!b || n - b.t > windowMs) { b = { t: n, c: 0 }; RL_BUCKETS.set(key, b); }
+  b.c++;
+  return b.c > max;
+}
+setInterval(() => { const n = Date.now(); for (const [k, b] of RL_BUCKETS) if (n - b.t > 15 * 60_000) RL_BUCKETS.delete(k); }, 5 * 60_000);
+const reqIp = req => String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || 'unknown';
+const RL_RULES = [
+  [/^\/api\/(send-mail|test-mail)$/, 60, 60_000],
+  [/^\/api\/tg\/sendPhotoBase64$/, 40, 60_000],
+  [/^\/api\/tg\/getUpdates$/, 6000, 60_000],          // polled every 1.5s by each open P2P screen
+  [/^\/api\/tg\//, 300, 60_000],
+  [/^\/api\//, 1200, 60_000],
+];
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (!req.path.startsWith('/api/')) return next();
+  const rule = RL_RULES.find(r => r[0].test(req.path));
+  if (rule && rlHit(`${rule[0].source}|${reqIp(req)}`, rule[1], rule[2])) {
+    log('SEC', `rate limit ${req.path} ip=${reqIp(req)}`);
+    return res.status(429).json({ ok: false, error: 'too_many_requests' });
+  }
+  next();
+});
+// Mail abuse guard: one address can't be mailed endlessly through the open mail endpoints.
+function mailFlood(to) {
+  const k = String(to || '').trim().toLowerCase();
+  return rlHit(`mailto|${k}`, 30, 10 * 60_000);
+}
+const cleanMailField = (v, max) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ').slice(0, max);
+
 if (ADMIN_LOGIN) ADMIN_LOGIN.mount(app);
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const PUBLIC_INDEX = path.join(PUBLIC_DIR, 'index.html');
 const ROOT_INDEX = path.join(__dirname, 'index.html');
 const INDEX_FILE = fs.existsSync(PUBLIC_INDEX) ? PUBLIC_INDEX : ROOT_INDEX;
+
+// SAFE-FIX: send the (very large) index page compressed — same file, much smaller download.
+let _idxGz = { mtime: 0, buf: null, etag: '' };
+function indexGz() {
+  const st = fs.statSync(INDEX_FILE);
+  if (_idxGz.buf && _idxGz.mtime === st.mtimeMs) return _idxGz;
+  const buf = zlib.gzipSync(fs.readFileSync(INDEX_FILE), { level: 6 });
+  _idxGz = { mtime: st.mtimeMs, buf, etag: `"gz-${st.size}-${Math.round(st.mtimeMs)}"` };
+  return _idxGz;
+}
+function sendIndexCompressed(req, res) {
+  try {
+    if (!fs.existsSync(INDEX_FILE) || !/\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) return false;
+    const g = indexGz();
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('ETag', g.etag);
+    res.setHeader('Cache-Control', 'no-cache');
+    if (req.headers['if-none-match'] === g.etag) { res.status(304).end(); return true; }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Content-Length', g.buf.length);
+    res.end(g.buf);
+    return true;
+  } catch (e) { return false; }
+}
+app.use((req, res, next) => {
+  if (req.method === 'GET' && (req.path === '/' || req.path === '/index.html') && sendIndexCompressed(req, res)) return;
+  next();
+});
 
 if (fs.existsSync(PUBLIC_DIR)) {
   app.use(express.static(PUBLIC_DIR));
@@ -3997,6 +4067,7 @@ app.post('/api/tg/sendPhotoBase64', async (req, res) => {
     if (!imageBase64 || typeof imageBase64 !== 'string') {
       return res.status(400).json({ ok: false, error: 'missing_image' });
     }
+    if (imageBase64.length > 13 * 1024 * 1024) return res.status(413).json({ ok: false, error: 'image_too_large' });
     const b64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
     const buf = Buffer.from(b64, 'base64');
     if (buf.length > 9 * 1024 * 1024) {
@@ -4533,6 +4604,8 @@ app.post('/api/test-mail', async (req, res) => {
     if (!RESEND_API_KEY && !mailer) return res.status(503).json({ ok: false, error: 'mail not configured: add RESEND_API_KEY' });
     const to = String(req.body?.to_email || req.query?.to || SMTP_USER || '').trim();
     if (!to || !to.includes('@')) return res.status(400).json({ ok: false, error: 'to_email required' });
+    if (!/^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/.test(to) || to.length > 200) return res.status(400).json({ ok: false, error: 'invalid email' });
+    if (mailFlood(to)) return res.status(429).json({ ok: false, error: 'too_many_requests' });
     const info = await sendMailAny({
       to,
       subject: 'BIEXC test mail',
@@ -4551,8 +4624,15 @@ app.post('/api/test-mail', async (req, res) => {
 app.post('/api/send-mail', async (req, res) => {
   try {
     if (!RESEND_API_KEY && !mailer) return res.status(503).json({ ok: false, error: 'mail not configured' });
-    const { to_email, to_name, subject, message, amount, status, uid } = req.body || {};
+    let { to_email, to_name, subject, message, amount, status, uid } = req.body || {};
     if (!to_email || !subject) return res.status(400).json({ ok: false, error: 'to_email & subject required' });
+    // SAFE-FIX: one valid address only, sane lengths, no header injection, no flooding one inbox.
+    to_email = String(to_email).trim();
+    if (!/^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/.test(to_email) || to_email.length > 200) return res.status(400).json({ ok: false, error: 'invalid email' });
+    subject = cleanMailField(subject, 200);
+    message = String(message || '').slice(0, 5000);
+    amount = cleanMailField(amount, 80); status = cleanMailField(status, 40); uid = cleanMailField(uid, 60);
+    if (mailFlood(to_email)) { log('SEC', `mail flood blocked → ${to_email}`); return res.status(429).json({ ok: false, error: 'too_many_requests' }); }
     // The server already emailed this user about this deposit/withdrawal/P2P → skip the app's duplicate.
     const cat = mailCat(subject);
     if (cat && serverMailedRecently(to_email, cat)) { log('MAIL', `skip app duplicate (${cat}) → ${to_email}`); return res.json({ ok: true, skipped: 'duplicate' }); }
@@ -4587,6 +4667,7 @@ if (db) {
 }
 
 app.get('/*splat', (_req, res) => {
+  if (!_req.path.startsWith('/api/') && sendIndexCompressed(_req, res)) return;
   if (fs.existsSync(INDEX_FILE)) return res.sendFile(INDEX_FILE);
   res.status(200).type('html').send('<!doctype html><title>BIEXC Bot</title><h1>BIEXC Bot is running</h1>');
 });
