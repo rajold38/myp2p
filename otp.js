@@ -149,6 +149,9 @@ export function mountOtp(app, { admin, db, log = console.log, adminKey = '' }) {
 
   // ── raw QR JSON (for polling) ─────────────────────────────────────
   app.get('/api/wa/qr.json', async (_req, res) => {
+    // Visiting a QR endpoint must keep QR generation active, just like the bot.
+    // Do not disturb an already registered account while it reconnects.
+    if (!WA.status().linked && !WA.status().registered) await WA.requestQR(0);
     const s = WA.status();
     const q = await WA.getQR();
     res.json({ ...s, qr: q?.qr || null, dataUrl: q?.dataUrl || null });
@@ -156,6 +159,7 @@ export function mountOtp(app, { admin, db, log = console.log, adminKey = '' }) {
 
   // ── QR page: scan format + click-to-copy ──────────────────────────
   app.get('/api/wa/qr', async (_req, res) => {
+    if (!WA.status().linked && !WA.status().registered) await WA.requestQR(0);
     const s = WA.status();
     const q = await WA.getQR();
     res.type('html').send(qrPage(s, q));
