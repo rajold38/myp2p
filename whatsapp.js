@@ -23,6 +23,7 @@ import makeWASocket, {
   BufferJSON,
   proto,
   DisconnectReason,
+  fetchLatestWaWebVersion,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore
 } from '@whiskeysockets/baileys';
@@ -174,11 +175,21 @@ export async function start(db) {
   db_ = db || db_;
   try {
     if (!authRef) authRef = await makeAuthState(db_);   // load ONCE, keep in memory
-    const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
+    // The repo's version can lag behind WhatsApp and get rejected with 405
+    // before a QR is emitted. Ask WhatsApp itself first; bound both lookups
+    // so a slow version endpoint cannot stall the bot indefinitely.
+    const live = await fetchLatestWaWebVersion({ timeout: 8_000 }).catch(error => ({ isLatest: false, error }));
+    let version = live.isLatest ? live.version : undefined;
+    if (!version) {
+      log(`live WA version lookup failed: ${live.error?.message || 'revision unavailable'} — using Baileys fallback`);
+      const fallback = await fetchLatestBaileysVersion({ timeout: 8_000 }).catch(() => null);
+      version = fallback?.version;
+    }
+    if (version) log(`connecting with WhatsApp Web ${version.join('.')}`);
     connState = 'connecting';
 
     const s = makeWASocket({
-      version,
+      ...(version ? { version } : {}),
       auth: { creds: authRef.state.creds, keys: makeCacheableSignalKeyStore(authRef.state.keys, silent) },
       logger: silent,
       printQRInTerminal: false,
