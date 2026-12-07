@@ -396,6 +396,16 @@ async function revokeKyc(uid) {
     { reply_markup: { inline_keyboard: [[{ text: '👁 Open user', callback_data: `userdetail_${uid}` }]] } });
 }
 
+/** Remove the user's withdrawal PIN (set from Settings → User Center). */
+async function resetUserPin(uid) {
+  const found = await findUserByUID(uid);
+  if (!found) { await tgSend(bad(`UID \`${uid}\` not found.`)); return; }
+  await db.ref(`users/${found.fuid}/profile`).update({ pinHash: null });
+  log('PIN', `withdraw PIN reset UID=${uid}`);
+  await tgSend(ok('WITHDRAW PIN RESET', [['👤 UID', `\`${uid}\``], ['ℹ️', 'PIN removed — user can set a new one']]),
+    { reply_markup: { inline_keyboard: [[{ text: '👁 Open user', callback_data: `userdetail_${uid}` }]] } });
+}
+
 // ════════════════════════════════════════════════════════════════════
 // BUTTON FLOWS — the bot asks, the admin just types the value
 // ════════════════════════════════════════════════════════════════════
@@ -535,6 +545,7 @@ async function runConfirm(id, hideHist = false) {
   if (c.op === 'allmail') return allMailRun(c.text);
   if (c.op === 'kycrevoke') return revokeKyc(c.uid);
   if (c.op === 'ban') return setBanned(c.uid, true);
+  if (c.op === 'pinreset') return resetUserPin(c.uid);
 }
 
 
@@ -2001,6 +2012,11 @@ async function handleCallback(cb, upd = null) {
     await tgAnswer(cb.id, '⏳ Working…'); setCbButtons(cb, m[1] ? '✔ DONE · hidden from history' : '✔ DONE'); return runConfirm(m[2], !!m[1]);
   }
   if (data === 'askcancel')                 { ASK = null; await tgAnswer(cb.id, 'Cancelled'); return tgSend('✖ Cancelled.', { reply_markup: MENU_KB }); }
+  if ((m = data.match(/^pinresetask_(.+)$/))) {
+    await tgAnswer(cb.id, 'Confirm');
+    const id = newConfirm({ op: 'pinreset', uid: m[1] });
+    return tgSend(`⚠️ Reset withdrawal PIN for \`${m[1]}\`? PIN hat jayega, user naya PIN set kar sakta hai.`, { reply_markup: { inline_keyboard: [[{ text: '✅ Yes, reset PIN', callback_data: `cfm_${id}` }, { text: '✖ Cancel', callback_data: 'askcancel' }]] } });
+  }
   if ((m = data.match(/^banask_(.+)$/))) {
     await tgAnswer(cb.id, 'Confirm');
     const id = newConfirm({ op: 'ban', uid: m[1] });
@@ -2670,6 +2686,7 @@ async function sendUserDetailCard(cb, uid) {
     hRow('Open orders', openOrders.length),
     ...orderLines,
     hRow('Min withdraw', mw),
+    hRow('Withdraw PIN', u.profile?.pinHash ? '🔐 Set' : 'Not set'),
     hSec('🎁 Referral'),
     hRow('Code', u.refer?.code ? hCode(u.refer.code) : '—'),
     hRow('Referred by', ref),
@@ -2687,6 +2704,7 @@ async function sendUserDetailCard(cb, uid) {
     [{ text: L.p2pBlockBuy ? '✅ Allow Buy' : '⛔ Block Buy', callback_data: `p2pblkb_${uid}` }, { text: L.p2pBlockSell ? '✅ Allow Sell' : '⛔ Block Sell', callback_data: `p2pblks_${uid}` }, { text: L.p2pBlocked ? '✅ Allow both' : '⛔ Block both', callback_data: `p2pblk_${uid}` }],
     [{ text: '🔢 P2P daily limit', callback_data: `plim_${uid}` }, { text: '💸 Min withdraw', callback_data: `mwd_${uid}` }],
     [{ text: '🔄 Close open P2P', callback_data: `closep2p_${uid}` }, { text: '💬 Message', callback_data: `msgprompt_${uid}` }],
+    ...(u.profile?.pinHash ? [[{ text: '🔓 Reset user PIN', callback_data: `pinresetask_${uid}` }]] : []),
     [{ text: '🔑 Login as user', callback_data: `userlogin_${uid}` }, u.banned ? { text: '✅ Unban', callback_data: `unban_${uid}` } : { text: '🚫 Ban', callback_data: `banask_${uid}` }],
     [{ text: '↻ Refresh', callback_data: `userdetail_${uid}` }, { text: '🆔 Other UID', callback_data: 'menu_find' }, { text: '🏠 Menu', callback_data: 'menu_home' }],
   ];
