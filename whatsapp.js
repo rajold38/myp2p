@@ -315,9 +315,17 @@ export async function isOnWhatsApp(jidPhone) {
 
 export async function sendText(phoneDigits, text) {
   if (connState !== 'open' || !sock) throw new Error('whatsapp_not_linked');
-  const jid = (await isOnWhatsApp(phoneDigits)) || `${phoneDigits}@s.whatsapp.net`;
-  await sock.sendMessage(jid, { text });
-  return true;
+  const digits = String(phoneDigits).replace(/\D/g, '');
+  const pnJid = `${digits}@s.whatsapp.net`;
+  const found = await isOnWhatsApp(digits);
+  // Try the plain phone JID first, then whatever onWhatsApp returned (may be a @lid).
+  const targets = [...new Set([pnJid, found].filter(Boolean))];
+  let lastErr;
+  for (const jid of targets) {
+    try { await sock.sendMessage(jid, { text }); return true; }
+    catch (e) { lastErr = e; log(`send to ${jid.replace(/\d(?=\d{2})/g, '*')} failed: ${e.message}`); }
+  }
+  throw lastErr || new Error('send_failed');
 }
 
 /** Real unlink (removes the device from the phone too). */
