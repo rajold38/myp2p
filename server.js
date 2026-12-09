@@ -1181,8 +1181,9 @@ async function handleSupCb(cb, act, fuid) {
   if (!db) return tgAnswerSup(cb.id, 'Backend offline');
   const lite = await supLite(fuid);
   if (act === 'acc') {
-    const t = await supRef(fuid, 'meta').transaction(c => { if (!c || c.status !== 'waiting') return; c.status = 'live'; c.acceptedAt = Date.now(); c.agent = 'Elina · BIEXC Support'; c.agentAvatar = 'elina'; return c; });
-    if (!t.committed) return tgAnswerSup(cb.id, 'Already handled ✔', true);
+    const t = await supRef(fuid, 'meta').transaction(c => { if (c === null) return null; if (c.status !== 'waiting') return; c.status = 'live'; c.acceptedAt = Date.now(); c.agent = 'Elina · BIEXC Support'; c.agentAvatar = 'elina'; return c; });
+    if (!t.committed || t.snapshot.val()?.status !== 'live') { log('SUP', `accept skipped for ${fuid} — status ${t.snapshot.val()?.status}`); return tgAnswerSup(cb.id, 'Already handled ✔', true); }
+    log('SUP', `accepted ${fuid}`);
     await supPush(fuid, { from: 'sys', text: 'A support agent has joined the chat ✅' });
     await supSetActive(fuid);
     await tgAnswerSup(cb.id, '✅ Connected');
@@ -1193,7 +1194,7 @@ async function handleSupCb(cb, act, fuid) {
     return supQueue(fuid);
   }
   if (act === 'rej') {
-    const t = await supRef(fuid, 'meta').transaction(c => { if (!c || c.status !== 'waiting') return; c.status = 'bot'; c.busyAt = Date.now(); return c; });
+    const t = await supRef(fuid, 'meta').transaction(c => { if (c === null) return null; if (c.status !== 'waiting') return; c.status = 'bot'; c.busyAt = Date.now(); return c; });
     if (!t.committed) return tgAnswerSup(cb.id, 'Already handled ✔', true);
     await supPush(fuid, { from: 'sys', text: 'All our agents are busy right now. Please try again in a few minutes — our assistant can still help you meanwhile.' });
     await tgAnswerSup(cb.id, 'Marked busy');
@@ -1212,7 +1213,7 @@ async function handleSupCb(cb, act, fuid) {
 }
 async function supEnd(fuid, cbId) {
   const lite = await supLite(fuid);
-  const t = await supRef(fuid, 'meta').transaction(c => { if (!c || c.status === 'closed') return; c.status = 'closed'; c.closedBy = 'agent'; c.closedAt = Date.now(); return c; });
+  const t = await supRef(fuid, 'meta').transaction(c => { if (c === null) return null; if (c.status === 'closed') return; c.status = 'closed'; c.closedBy = 'agent'; c.closedAt = Date.now(); return c; });
   if (SUP.active === fuid) await supSetActive(null);
   if (!t.committed) { if (cbId) await tgAnswerSup(cbId, 'Already ended ✔'); return; }
   await supPush(fuid, { from: 'sys', text: 'The agent has ended this chat. Thank you for contacting BIEXC Support 💛' });
