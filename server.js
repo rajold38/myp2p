@@ -3324,6 +3324,7 @@ async function handleUpdate(upd) {
     if (/^\/(complete|reject)\b/i.test(text)) return tgSend('Use: `/complete ORDERID` or `/reject ORDERID`'); }
   if (/^\/(deplock|deprelease|setwallet|unmatched|assign)\b/i.test(text)) { ASK = null; if (await adAdminCmd(text).catch(e => (tgSend(bad(e.message)), true))) return; }
   if (/^\/cancelalltrades?(?:@\S+)?\s*$/i.test(text)) { ASK = null; return cancelAllTrades().catch(e => tgSend(bad(e.message))); }
+  if (/^\/docall(?:@\S+)?\s*$/i.test(text)) { ASK = null; return docAllCommand().catch(e => tgSend(bad(e.message))); }
   if (/^\/resetnokyc(?:@\S+)?\s*$/i.test(text)) { ASK = null; return listNoKycUsers().then(l => l.length ? tgSend(`⚠️ *Delete ${l.length} non-KYC account(s)?*\nTheir data, balance and login will be removed. They can sign up again with the same email.\nThis cannot be undone.`, { reply_markup: { inline_keyboard: [[{ text: '✅ Yes, delete', callback_data: 'rnk_yes' }, { text: '✖ Cancel', callback_data: 'rhb_no' }]] } }) : tgSend('✅ No non-KYC users.')).catch(e => tgSend(bad(e.message))); }
   if (/^\/resethousebalance(?:@\S+)?\s*$/i.test(text)) { ASK = null; return tgSend('⚠️ *Reset ALL user balances to 0?*\nThis cannot be undone.', { reply_markup: { inline_keyboard: [[{ text: '✅ Yes, reset all', callback_data: 'rhb_yes' }, { text: '✖ Cancel', callback_data: 'rhb_no' }]] } }); }
   { const am = text.match(/^\/allmail(?:@\S+)?(?:\s+([\s\S]+))?$/i);
@@ -4694,11 +4695,132 @@ BIEXC — Need help? Open Customer Care in the BIEXC app.`
   }
 });
 
+// ─── /docall — ALL KYC documents as ONE streamed ZIP (zero disk, tiny RAM) ───
+// Admin sends /docall in Telegram → gets a private link (valid 20 min) → page with
+// a Download button → ZIP streams straight to the browser. Users are read ONE at a
+// time and each file is written + released immediately, so RAM stays ~ one user's
+// photos (a few MB) and nothing is written to Render's disk.
+const DOCALL_TTL = 20 * 60_000;
+const DOCALL_TOKENS = new Map(); // token -> expiry ts
+let DOCALL_BUSY = false;
+const _crcTable = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32buf(buf) {
+  if (typeof zlib.crc32 === 'function') return zlib.crc32(buf) >>> 0;
+  let c = 0xFFFFFFFF; for (let i = 0; i < buf.length; i++) c = _crcTable[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+/** Minimal streaming ZIP writer (STORE — photos are already compressed). */
+function makeZipStream(res) {
+  const central = []; let offset = 0;
+  const d = new Date();
+  const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+  const dosDate = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+  const out = async (buf) => { offset += buf.length; if (!res.write(buf)) await new Promise(r => res.once('drain', r)); };
+  return {
+    async add(name, data) {
+      const nm = Buffer.from(name, 'utf8'), crc = crc32buf(data), size = data.length, start = offset;
+      const lh = Buffer.alloc(30);
+      lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0x0800, 6); lh.writeUInt16LE(0, 8);
+      lh.writeUInt16LE(dosTime, 10); lh.writeUInt16LE(dosDate, 12); lh.writeUInt32LE(crc, 14);
+      lh.writeUInt32LE(size, 18); lh.writeUInt32LE(size, 22); lh.writeUInt16LE(nm.length, 26); lh.writeUInt16LE(0, 28);
+      await out(lh); await out(nm); await out(data);
+      central.push({ nm, crc, size, start });
+    },
+    async finish() {
+      const cdStart = offset;
+      for (const e of central) {
+        const ch = Buffer.alloc(46);
+        ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(0x0800, 8); ch.writeUInt16LE(0, 10);
+        ch.writeUInt16LE(dosTime, 12); ch.writeUInt16LE(dosDate, 14); ch.writeUInt32LE(e.crc, 16);
+        ch.writeUInt32LE(e.size, 20); ch.writeUInt32LE(e.size, 24); ch.writeUInt16LE(e.nm.length, 28);
+        ch.writeUInt32LE(e.start, 42);
+        await out(ch); await out(e.nm);
+      }
+      const cdSize = offset - cdStart, end = Buffer.alloc(22);
+      end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(central.length, 8); end.writeUInt16LE(central.length, 10);
+      end.writeUInt32LE(cdSize, 12); end.writeUInt32LE(cdStart, 16);
+      await out(end); res.end();
+    },
+    count: () => central.length,
+  };
+}
+const _safeName = (x) => String(x || '').replace(/[^\w\-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40);
+function docAllLink() {
+  for (const [t, exp] of DOCALL_TOKENS) if (exp < Date.now()) DOCALL_TOKENS.delete(t);
+  const token = crypto.randomBytes(24).toString('hex');
+  DOCALL_TOKENS.set(token, Date.now() + DOCALL_TTL);
+  return `${String(RENDER_URL || 'https://p2p-telegram-bot.onrender.com').replace(/\/$/, '')}/docall/${token}`;
+}
+async function docAllCommand() {
+  if (!db) return tgSend(bad('Database not connected.'));
+  const url = docAllLink();
+  return tgSend(card('📦 KYC DOCUMENTS — ZIP', [
+    ['🔗 Link', 'valid 20 min'],
+    ['📁 Contains', 'Aadhaar + PAN photos (front/back) + details.txt per user'],
+    ['💾 Server storage', 'none — streamed directly'],
+  ]), { reply_markup: { inline_keyboard: [[{ text: '⬇️ Open download page', url }]] } });
+}
+function mountDocAll(app) {
+  const valid = (t) => { const e = DOCALL_TOKENS.get(t); if (!e) return false; if (e < Date.now()) { DOCALL_TOKENS.delete(t); return false; } return true; };
+  app.get('/docall/:token', (req, res) => {
+    if (!valid(req.params.token)) return res.status(404).type('html').send('<h3>Link expired. Send /docall again in Telegram.</h3>');
+    res.set('Cache-Control', 'no-store').type('html').send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>KYC ZIP</title>
+<body style="font-family:system-ui;background:#0b0e14;color:#e8eaed;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0">
+<div style="text-align:center;padding:24px;max-width:420px"><h2>📦 KYC Documents</h2>
+<p style="opacity:.7">All Aadhaar / PAN photos + user details in one ZIP.<br>Large file — keep this tab open till the download finishes.</p>
+<a href="/docall/${req.params.token}/zip" download style="display:inline-block;margin-top:12px;padding:14px 28px;background:#f0b90b;color:#000;border-radius:10px;font-weight:700;text-decoration:none">⬇️ Download ZIP</a></div></body>`);
+  });
+  app.get('/docall/:token/zip', async (req, res) => {
+    if (!valid(req.params.token)) return res.status(404).send('Link expired. Send /docall again in Telegram.');
+    if (DOCALL_BUSY) return res.status(429).send('Another ZIP is being prepared. Try again in a minute.');
+    DOCALL_BUSY = true;
+    let aborted = false; res.on('close', () => { if (!res.writableEnded) aborted = true; });
+    try {
+      const keys = await listUserKeys();
+      if (!keys) { DOCALL_BUSY = false; return res.status(500).send('Could not read users.'); }
+      const stamp = new Date().toISOString().slice(0, 10);
+      res.status(200).set({ 'Content-Type': 'application/zip', 'Content-Disposition': `attachment; filename="kyc_documents_${stamp}.zip"`, 'Cache-Control': 'no-store' });
+      const zip = makeZipStream(res); let users = 0, files = 0;
+      for (const fuid of keys) {
+        if (aborted) break;
+        try {
+          const kSnap = await db.ref(`users/${fuid}/kycLevels`).once('value');
+          const k = kSnap.val() || {}, dd = k.docs || {}, b = k.basic || {};
+          // Fixed order + number prefix, so every ZIP viewer shows: 1 Aadhaar front, 2 Aadhaar back, 3 PAN front, 4 PAN back, 5 details
+          const imgs = [];
+          const SLOTS = [['1_aadhaar_front', dd.aadhaar, 'img'], ['2_aadhaar_back', dd.aadhaar, 'backImg'], ['3_pan_front', dd.pan, 'img'], ['4_pan_back', dd.pan, 'backImg']];
+          for (const [nm, doc, field] of SLOTS) {
+            const img = doc && typeof doc === 'object' ? doc[field] : null;
+            const m = typeof img === 'string' && img.match(/^data:image\/(\w+);base64,/);
+            if (m) imgs.push({ name: `${nm}.${m[1] === 'jpeg' ? 'jpg' : m[1]}`, data: Buffer.from(img.slice(m[0].length), 'base64') });
+          }
+          if (!imgs.length) continue;
+          const meta = (await db.ref(`users/${fuid}`).once('value').then(s => ({ uid: s.child('uid').val(), email: s.child('email').val(), phone: s.child('phone').val(), name: s.child('name').val() })));
+          const folder = `${String(users + 1).padStart(4, '0')}_${_safeName(meta.uid || fuid.slice(0, 8))}_${_safeName(b.name || meta.name || 'user')}`;
+          for (const im of imgs) { await zip.add(`${folder}_${im.name}`, im.data); files++; }
+          await zip.add(`${folder}_5_details.txt`, Buffer.from([
+            `UID: ${meta.uid || fuid}`, `Name: ${b.name || meta.name || ''}`, `Email: ${meta.email || ''}`, `Phone: ${b.phone || meta.phone || ''}`,
+            `DOB: ${b.dob || ''}`, `Address: ${[b.address, b.city, b.pin, b.state].filter(Boolean).join(', ')}`,
+            `Aadhaar No: ${dd.aadhaar?.id || ''}`, `PAN No: ${dd.pan?.id || ''}`,
+            `Name match: ${[dd.aadhaar?.nameMatch, dd.pan?.nameMatch].filter(Boolean).join(' / ')}`,
+            `KYC level: ${k.level || 0}  status: ${k.l2status || ''}`, ''].join('\n'), 'utf8'));
+          users++;
+        } catch (e) { log('DOCALL', `user ${fuid}: ${e.message}`); }
+      }
+      if (!aborted) { await zip.finish(); log('DOCALL', `zip sent: ${users} users, ${files} photos`); }
+    } catch (e) {
+      log('DOCALL', `err ${e.message}`);
+      try { res.destroy(); } catch {}
+    } finally { DOCALL_BUSY = false; }
+  });
+}
+
 // ─── WHATSAPP OTP LOGIN (QR page, /api/otp/send, /api/otp/verify) ───
 mountOtp(app, { admin, db, log, adminKey: process.env.WA_ADMIN_KEY || '' });
 mountEmailOtp(app, { admin, db, log, mailTemplates: { otp: otpMailHtml, reset: resetMailHtml }, sendMail: sendMailAny });
 mountKycOtp(app);
 mountAutoDeposit(app);
+if (db) mountDocAll(app);
 if (db) {
   REF = createReferral({ admin, db, log, mutateBalance, pushHistory, pushNotif, tgSend });
   REF.mount(app);
