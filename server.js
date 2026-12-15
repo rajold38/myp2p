@@ -1,22 +1,6 @@
-import { spawn } from 'node:child_process';
-
-// ── Memory guard: Node's default heap (~256MB) is too small once the users tree grows.
-// Relaunch once with a bigger heap (override with HEAP_MB env). Fixes "heap out of memory" crash loop.
-if (!process.env.__BIEXC_HEAP && !process.execArgv.some(a => a.includes('max-old-space-size'))) {
-  const mb = String(parseInt(process.env.HEAP_MB, 10) || 440);
-  const child = spawn(process.execPath, [`--max-old-space-size=${mb}`, ...process.execArgv, ...process.argv.slice(1)],
-    { stdio: 'inherit', env: { ...process.env, __BIEXC_HEAP: '1' } });
-  const fwd = sig => { try { child.kill(sig); } catch {} };
-  process.on('SIGTERM', () => fwd('SIGTERM')); process.on('SIGINT', () => fwd('SIGINT'));
-  const exitCode = await new Promise(resolve => {
-    child.once('error', error => {
-      console.error('[MEMORY_GUARD] Could not start the larger-heap server process:', error);
-      resolve(1);
-    });
-    child.once('exit', (code, sig) => resolve(code ?? (sig ? 1 : 0)));
-  });
-  process.exit(exitCode);
-}
+// Single Node process: do not spawn a second copy to enlarge the heap.
+// For a 512 MB host use NODE_OPTIONS=--max-old-space-size=256.
+// The remaining memory is needed by native buffers, TLS, Firebase and WhatsApp.
 // ════════════════════════════════════════════════════════════════════
 // BIEXC — P2P + Trading Terminal Backend v5.0 (one-tap safe, KYC-locked P2P, tested)
 //
@@ -107,6 +91,69 @@ if (!BACKEND_DISABLED) {
   log('INIT', `✅ Firebase Admin ready | instance=${INSTANCE_ID}`);
 }
 
+
+
+// <MEMORY_SAFE_USER_READS>
+// REST reads do not install an SDK subscription/cache for the entire users tree.
+// Only keys are listed globally; user records are consumed one at a time.
+const USER_READ_CONCURRENCY = 2;
+let userReadsActive = 0;
+const userReadWaiters = [];
+async function withUserReadSlot(work) {
+  if (userReadsActive >= USER_READ_CONCURRENCY) await new Promise(resolve => userReadWaiters.push(resolve));
+  else userReadsActive++;
+  try { return await work(); }
+  finally {
+    const next = userReadWaiters.shift();
+    if (next) next(); else userReadsActive--;
+  }
+}
+async function readUsersRest(key = null, shallow = false) {
+  return withUserReadSlot(async () => {
+    const credential = admin.app().options.credential;
+    if (!credential) throw new Error('Database credential unavailable');
+    const token = await credential.getAccessToken();
+    const base = String(FIREBASE_DB_URL).replace(/\/$/, '');
+    const url = new URL(`${base}/users${key === null ? '' : '/' + encodeURIComponent(key)}.json`);
+    if (shallow) url.searchParams.set('shallow', 'true');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30_000);
+    try {
+      const response = await fetch(url, {
+        headers: { Authorization: `Bearer ${token.access_token}`, 'X-Firebase-ETag': 'true' },
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error(`Database read failed (${response.status})`);
+      const value = await response.json();
+      return { value, etag: response.headers.get('etag') || crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex') };
+    } finally { clearTimeout(timer); }
+  });
+}
+async function userScan() {
+  const { value } = await readUsersRest(null, true);
+  const keys = Object.keys(value || {}).sort();
+  return {
+    async forEach(visitor) {
+      for (const key of keys) {
+        const { value: user } = await readUsersRest(key);
+        if (user !== null) {
+          const stop = await visitor({ key, val: () => user, exists: () => true });
+          if (stop === true) break;
+        }
+      }
+    },
+    async *[Symbol.asyncIterator]() {
+      for (const key of keys) {
+        const { value: user } = await readUsersRest(key);
+        if (user !== null) yield { key, val: () => user };
+      }
+    },
+  };
+}
+const compactUser = u => ({ uid: u.uid, name: u.name, email: u.email, phone: u.phone,
+  banned: u.banned, frozen: u.frozen, balance: u.balance, balances: u.balances,
+  profile: { nickname: u.profile?.nickname, email: u.profile?.email } });
+// </MEMORY_SAFE_USER_READS>
 
 // ════════════════════════════════════════════════════════════════════
 // CORE PRIMITIVES — used by every approve/reject/credit/debit path
@@ -295,7 +342,7 @@ async function findUserByUID(uid) {
   const U = raw.toUpperCase();
   try {
     for (const v of [U, raw]) {
-      const snap = await db.ref('users').orderByChild('uid').equalTo(v).once('value');
+      const snap = await db.ref('users').orderByChild('uid').equalTo(v).limitToFirst(1).once('value');
       if (snap.exists()) { const val = snap.val(); const fuid = Object.keys(val)[0]; return { fuid, user: val[fuid] }; }
     }
   } catch (e) {}
@@ -305,10 +352,10 @@ async function findUserByUID(uid) {
       if (d.exists()) return { fuid: raw, user: d.val() };
     }
   } catch (e) {}
-  const all = await db.ref('users').once('value');
+  const all = await userScan();
   const digits = raw.replace(/\D/g, '');
   let exact = null, loose = null;
-  all.forEach(child => {
+  await all.forEach(child => {
     const u = child.val() || {}; const k = child.key;
     if (String(u.uid || '').toUpperCase() === U || k === raw) { exact = exact || { fuid: k, user: u }; return; }
     if (!loose && (
@@ -443,13 +490,13 @@ async function askAmount(kind, uid, coin) {
 
 async function sendSearchResults(q) {
   const Q = q.toLowerCase();
-  const snap = await db.ref('users').once('value');
+  const snap = await userScan();
   const hits = [];
-  snap.forEach(c => {
+  await snap.forEach(c => {
     const u = c.val(); if (!u || typeof u !== 'object') return;
     const id = shownUID(c.key, u);
     const hay = `${u.name || ''} ${u.email || ''} ${u.phone || ''} ${u.kycLevels?.basic?.name || ''} ${u.kycLevels?.basic?.phone || ''} ${id} ${c.key}`.toLowerCase();
-    if (hay.includes(Q)) hits.push({ ...u, uid: id });
+    if (hay.includes(Q)) hits.push({ ...compactUser(u), uid: id });
   });
   if (!hits.length) {
     await tgSend(bad(`No user matches “${q}”.`), { reply_markup: { inline_keyboard: [[{ text: '🔎 Search again', callback_data: 'menu_search' }, { text: '🏠 Menu', callback_data: 'menu_home' }]] } });
@@ -1221,9 +1268,9 @@ async function supEnd(fuid, cbId) {
   await tgFetchSup('sendMessage', { chat_id: TG_CHAT_SUPPORT, text: `🔚 Chat with ${lite.name} · UID ${lite.uid} ended.` });
 }
 async function supList() {
-  const snap = await db.ref('users').once('value');
+  const snap = await userScan();
   const rows = [];
-  snap.forEach(c => { const m = c.val()?.support?.meta; if (m && (m.status === 'live' || m.status === 'waiting')) rows.push({ fuid: c.key, m, u: c.val() }); });
+  await snap.forEach(c => { const m = c.val()?.support?.meta; if (m && (m.status === 'live' || m.status === 'waiting')) rows.push({ fuid: c.key, m, u: compactUser(c.val()) }); });
   if (!rows.length) return tgSendSup('🎧 No open support chats right now.');
   const kb = rows.slice(0, 20).map(r => [{ text: `${r.m.status === 'live' ? '🟢' : '🟡'} ${(r.u.profile?.nickname || r.u.name || 'User').slice(0, 20)} · ${shownUID(r.fuid, r.u)}${SUP.active === r.fuid ? ' (active)' : ''}`, callback_data: r.m.status === 'live' ? `sup_sw_${r.fuid}` : `sup_acc_${r.fuid}` }]);
   return tgFetchSup('sendMessage', { chat_id: TG_CHAT_SUPPORT, text: `🎧 Open support chats (${rows.length})\n🟢 live — tap to reply  ·  🟡 waiting — tap to accept`, reply_markup: { inline_keyboard: kb } });
@@ -1769,48 +1816,46 @@ function mountKycOtp(app) {
   });
 }
 
-// MEMORY: chats/support hold big base64 photos and the handlers below never read them
-// (they only need to know "does support exist"). Skip copying them on every change event.
-function lightUserVal(snap) {
-  const o = {};
-  snap.forEach(c => {
-    if (c.key === 'chats') return;
-    if (c.key === 'support') { o.support = c.hasChild('meta') ? { meta: c.child('meta').val() } : true; return; }
-    o[c.key] = c.val();
-  });
-  return o;
+// <MEMORY_SAFE_USER_WATCHER>
+// Never subscribe to /users: Firebase otherwise retains all images/history in RAM.
+// Non-overlapping scans keep every feature, using durable request/transfer locks.
+const USER_POLL_MS = 3000;
+const USER_ETAGS = new Map();
+async function processUserRecord(key, v, firstSeen) {
+  await ensureUid(key, v);
+  if (v.support) await supQueue(key);
+  await migrateLegacyBalanceOnce(key, v);
+  await processPendingMap(key, v);
+  await processTransfers(key, v);
+  await maybeForwardKycSubmission(key, v);
+  if (REF && v.referral?.by && !v.referral.rewarded) await REF.evaluate(key);
+  if (firstSeen) await alertNewUser(key, v);
+  await evaluateBonus(key, v);
 }
-if (db) {
-  db.ref('users').on('child_changed', async (snap) => {
-    if (!(await amIActive())) return;
-    const v = lightUserVal(snap);
-    ensureUid(snap.key, v).catch(e => log('ERR', `uid ${e.message}`));
-    if (v.support) supQueue(snap.key);
-    await migrateLegacyBalanceOnce(snap.key, v);
-    await processPendingMap(snap.key, v);
-    await processTransfers(snap.key, v).catch(e => log('ERR', `xfer ${e.message}`));
-    await maybeForwardKycSubmission(snap.key, v).catch(e => log('ERR', `kyc ${e.message}`));
-    if (REF && v.referral?.by && !v.referral.rewarded) await REF.evaluate(snap.key).catch(e => log('ERR', `refer ${e.message}`));
-    await evaluateBonus(snap.key, v);
-  });
-  // Startup fires child_added for EVERY user at once; run them a few at a time so memory stays flat.
-  const USR_Q = []; let usrRun = 0;
-  const usrNext = () => { while (usrRun < 4 && USR_Q.length) { const j = USR_Q.shift(); usrRun++; j().catch(e => log('ERR', `user ${e.message}`)).finally(() => { usrRun--; setImmediate(usrNext); }); } };
-  db.ref('users').on('child_added', (snap) => { USR_Q.push(() => onUserAdded(snap.key)); usrNext(); });
-  async function onUserAdded(key) {
-    if (!(await amIActive())) return;
-    const snap = { key, val: () => null };
-    let v = {}; try { v = lightUserVal(await db.ref(`users/${key}`).once('value')); } catch { return; }
-    ensureUid(snap.key, v).catch(e => log('ERR', `uid ${e.message}`));
-    if (v.support) supQueue(snap.key);
-    await migrateLegacyBalanceOnce(snap.key, v);
-    await processPendingMap(snap.key, v, BOT_START_TIME - 10_000);
-    await processTransfers(snap.key, v).catch(e => log('ERR', `xfer ${e.message}`));
-    await maybeForwardKycSubmission(snap.key, v).catch(e => log('ERR', `kyc ${e.message}`));
-    await alertNewUser(snap.key, v).catch(e => log('ERR', `newuser ${e.message}`));
-    await evaluateBonus(snap.key, v);
+async function pollUsersOnce() {
+  if (!(await amIActive())) return;
+  const { value } = await readUsersRest(null, true);
+  const keys = Object.keys(value || {}).sort();
+  const present = new Set(keys);
+  for (const key of USER_ETAGS.keys()) if (!present.has(key)) USER_ETAGS.delete(key);
+  for (const key of keys) {
+    try {
+      const { value: v, etag } = await readUsersRest(key);
+      if (!v || USER_ETAGS.get(key) === etag) continue;
+      const firstSeen = !USER_ETAGS.has(key);
+      await processUserRecord(key, v, firstSeen);
+      // Failed processing is retried next pass; don't mark it processed early.
+      USER_ETAGS.set(key, etag);
+    } catch (e) { log('USER', `read/process failed ${key}: ${e.message}`); }
   }
 }
+async function userPollLoop() {
+  while (db) {
+    try { await pollUsersOnce(); } catch (e) { log('USER', `scan failed: ${e.message}`); }
+    await new Promise(resolve => setTimeout(resolve, USER_POLL_MS));
+  }
+}
+// </MEMORY_SAFE_USER_WATCHER>
 
 // ════════════════════════════════════════════════════════════════════
 // APPROVE / REJECT / CANCEL — idempotent, multi-coin
@@ -2164,9 +2209,9 @@ async function handleApproveRejectCb(cb, action, cbId, upd = null) {
 // Works even when the user never taps Release/Paid or is offline.
 // ════════════════════════════════════════════════════════════════════
 async function findOrderById(orderId) {
-  const snap = await db.ref('users').once('value');
+  const snap = await userScan();
   let hit = null;
-  snap.forEach(c => {
+  await snap.forEach(c => {
     if (hit) return;
     const o = c.val()?.orders?.[orderId];
     if (o) hit = { fuid: c.key, user: c.val(), order: o };
@@ -2205,16 +2250,16 @@ async function adminSettleOrder(orderId,action,quiet=false){
 
 /** /cancelalltrades — reject every pending deposit/withdrawal and every open P2P order (SELL USDT refunded once) and clear stuck chats. */
 async function cancelAllTrades() {
-  const snap = await db.ref('users').once('value');
+  const snap = await userScan();
   const jobs = [];
-  snap.forEach(c => {
+  await snap.forEach(c => {
     const u = c.val() || {};
     for (const id of Object.keys(u.orders || {})) jobs.push({ fuid: c.key, id });
     for (const id of Object.keys(u.chats || {})) if (!(u.orders || {})[id]) jobs.push({ fuid: c.key, id, chatOnly: true });
   });
   // Pending deposit / withdrawal requests (dep/wit) — rejected the same way as the ❌ button.
   const reqs = [];
-  snap.forEach(c => {
+  await snap.forEach(c => {
     const pr = (c.val() || {}).pendingReqs || {};
     for (const type of ['dep', 'wit']) for (const [cbId, r] of Object.entries(pr[type] || {})) {
       if (cbId === 'botLock') continue;
@@ -2254,9 +2299,9 @@ async function cancelAllTrades() {
 
 /** /resethousebalance — after confirmation, set every coin balance of every user to 0. */
 async function resetAllBalances() {
-  const snap = await db.ref('users').once('value');
+  const snap = await userScan();
   const upd = {}; let n = 0;
-  snap.forEach(c => {
+  await snap.forEach(c => {
     const u = c.val(); if (!u || typeof u !== 'object') return;
     n++;
     for (const k of Object.keys(u.balances && typeof u.balances === 'object' ? u.balances : {})) upd[`users/${c.key}/balances/${k}`] = 0;
@@ -2273,9 +2318,9 @@ async function resetAllBalances() {
 async function findWitReq(cbId) {
   const c = sentByCbId.get(cbId);
   if (c && c.hid) return { fuid: c.fuid, hid: c.hid, amt: c.amt, coin: c.coin || 'USDT' };
-  const snap = await db.ref('users').once('value');
+  const snap = await userScan();
   let out = null;
-  snap.forEach(child => {
+  await snap.forEach(child => {
     const map = child.val()?.pendingReqs?.wit || {};
     for (const [k, r] of Object.entries(map)) {
       if ((k === cbId || r?.cbId === cbId) && r?.hid) out = { fuid: child.key, hid: r.hid, amt: r.amt, coin: r.coin || 'USDT' };
@@ -2298,8 +2343,8 @@ async function processApproveReject(cb, action, cbId) {
   let req = null;
   if (!ctx) {
     // Scan for the pending request matching this cbId
-    const snap = await db.ref('users').once('value');
-    snap.forEach(child => {
+    const snap = await userScan();
+    await snap.forEach(child => {
       const reqs = child.val()?.pendingReqs || {};
       for (const type of ['dep', 'wit']) {
         const map = reqs[type] || {};
@@ -2394,8 +2439,8 @@ async function p2pLiveStats() {
   const out = { active: 0, buy: 0, sell: 0, paid: 0, todayDone: 0, todayUsdt: 0, todayInr: 0 };
   try {
     const from = istDayStart();
-    const snap = await db.ref('users').once('value');
-    snap.forEach(c => {
+    const snap = await userScan();
+    await snap.forEach(c => {
       const u = c.val() || {};
       for (const o of Object.values(u.orders || {})) {
         const st = String(o?.status || '').toLowerCase();
@@ -2578,9 +2623,9 @@ function kycAllowsTrade(u) {
 async function findTradeOwner(tradeCb) {
   try {
     const orderId = String(tradeCb).split('_')[1];
-    const snap = await db.ref('users').once('value');
+    const snap = await userScan();
     let hit = null;
-    snap.forEach(c => {
+    await snap.forEach(c => {
       if (hit) return;
       const u = c.val() || {};
       const chats = u.chats || {};
@@ -2764,9 +2809,9 @@ async function sendUserHistory(uid, limit = 15) {
 
 /** Users that have not finished KYC (Level 2 / approved). */
 async function listNoKycUsers() {
-  const snap = await db.ref('users').once('value');
+  const snap = await userScan();
   const out = [];
-  snap.forEach(c => { const u = c.val(); if (u && typeof u === 'object' && !kycInfo(u).done) out.push({ fuid: c.key, uid: u.uid, user: u }); });
+  await snap.forEach(c => { const u = c.val(); if (u && typeof u === 'object' && !kycInfo(u).done) out.push({ fuid: c.key, uid: u.uid }); });
   return out;
 }
 
@@ -2793,14 +2838,14 @@ async function resetNoKycUsers() {
 }
 
 async function handleActiveUsers() {
-  const snap = await db.ref('users').once('value');
+  const snap = await userScan();
   const users = [];
-  snap.forEach(c => {
+  await snap.forEach(c => {
     const u = c.val(); if (!u || typeof u !== 'object') return;
     const bals = {};
     for (const [k, v] of Object.entries(u.balances && typeof u.balances === 'object' ? u.balances : {})) { const n = r8(v); if (n > 0) bals[k.toUpperCase()] = n; }
     if (bals.USDT === undefined && r8(u.balance) > 0) bals.USDT = r8(u.balance);
-    if (Object.keys(bals).length) users.push({ ...u, uid: shownUID(c.key, u), bals });
+    if (Object.keys(bals).length) users.push({ ...compactUser(u), uid: shownUID(c.key, u), bals });
   });
   if (!users.length) { await tgSend('No users with balance.'); return; }
   users.sort((a, b) => (b.bals.USDT || 0) - (a.bals.USDT || 0));
@@ -2816,9 +2861,9 @@ async function handleActiveUsers() {
 }
 
 async function handleUsersList() {
-  const snap = await db.ref('users').once('value');
+  const snap = await userScan();
   const users = [];
-  snap.forEach(c => { const u = c.val(); if (u && typeof u === 'object') users.push({ ...u, uid: shownUID(c.key, u) }); });
+  await snap.forEach(c => { const u = c.val(); if (u && typeof u === 'object') users.push({ ...compactUser(u), uid: shownUID(c.key, u) }); });
   if (!users.length) { await tgSend(bad('No users yet.')); return; }
   users.sort((a, b) => r8((b.balances || {}).USDT || b.balance || 0) - r8((a.balances || {}).USDT || a.balance || 0));
   await tgSend(card('👥 ALL USERS', [['Total', users.length], ['Sorted by', 'USDT balance']]));
@@ -2838,13 +2883,13 @@ async function handleUsersList() {
 
 /** One pass over `users` → every number the dashboard / stats / summary need. */
 async function collectStats() {
-  const snap = await db.ref('users').once('value');
+  const snap = await userScan();
   const s = {
     total: 0, banned: 0, totalUsdt: 0, pendDep: 0, pendWit: 0, pendDepAmt: 0, pendWitAmt: 0,
     activeP2P: 0, newToday: 0, depToday: 0, depTodayAmt: 0, witToday: 0, witTodayAmt: 0, kycPending: 0,
   };
   const dayStart = istDayStart();
-  snap.forEach(c => {
+  await snap.forEach(c => {
     const u = c.val() || {}; if (!u.uid) return;
     s.total++; if (u.banned) s.banned++;
     s.totalUsdt += r8((u.balances || {}).USDT || u.balance || 0);
@@ -2893,7 +2938,7 @@ async function handleToday() {
   const wait = await tgSend('⏳ Counting today\'s activity…');
   try {
     const dayStart = istDayStart();
-    const snap = await db.ref('users').once('value');
+    const snap = await userScan();
     const t = {
       newUsers: 0,
       buyN: 0, buyUsdt: 0, buyInr: 0,
@@ -2903,7 +2948,7 @@ async function handleToday() {
       witN: 0, witUsdt: 0, witPendN: 0, witPendUsdt: 0, witRejN: 0,
       creditN: 0, creditUsdt: 0, debitN: 0, debitUsdt: 0,
     };
-    snap.forEach(c => {
+    await snap.forEach(c => {
       const u = c.val() || {}; if (!u.uid) return;
       if ((u.createdAt || 0) >= dayStart) t.newUsers++;
       for (const o of Object.values(u.orders || {})) {
@@ -3011,10 +3056,10 @@ async function alertNewUser(fuid, u) {
   ]), { reply_markup: { inline_keyboard: [[{ text: '👁 Open user', callback_data: `userdetail_${u.uid}` }]] } });
 }
 async function handleTrades() {
-  const snap = await db.ref('users').once('value');
+  const snap = await userScan();
   const lines = ['*📊 PENDING & LIVE TRADES*', LINE];
   let count = 0;
-  snap.forEach(child => {
+  await snap.forEach(child => {
     const u = child.val(); if (!u) return;
     const reqs = u.pendingReqs || {};
     for (const type of ['dep', 'wit']) {
@@ -3045,9 +3090,9 @@ async function handleTrades() {
 
 async function handleCancel(targetId) {
   let found = false;
-  const snap = await db.ref('users').once('value');
-  const all = snap.val() || {};
-  for (const [fuid, u] of Object.entries(all)) {
+  const snap = await userScan();
+  for await (const child of snap) {
+    const fuid = child.key, u = child.val();
     const reqs = u?.pendingReqs || {};
     for (const type of ['dep', 'wit']) {
       const map = reqs[type] || {};
@@ -3078,11 +3123,10 @@ async function handleCancel(targetId) {
 }
 
 async function handleCloseOrder(orderId) {
-  const snap = await db.ref('users').once('value');
+  const snap = await userScan();
   let done = false;
-  const users = [];
-  snap.forEach(c => users.push({ key: c.key, val: c.val() || {} }));
-  for (const { key, val: u } of users) {
+  for await (const child of snap) {
+    const key = child.key, u = child.val() || {};
     for (const [oid, ord] of Object.entries(u.orders || {})) {
       if (oid === orderId || String(ord?.id) === orderId) {
         const coin = (ord?.coin || 'USDT').toUpperCase();
@@ -3186,9 +3230,9 @@ async function handleConvert(uid, from, to, amt) {
 
 async function handleBroadcast(message) {
   if (!message) { await tgSend(bad('Usage: `/broadcast <message>`')); return; }
-  const snap = await db.ref('users').once('value');
+  const snap = await userScan();
   let count = 0;
-  snap.forEach(c => { if (c.val()?.uid) count++; });
+  await snap.forEach(c => { if (c.val()?.uid) count++; });
   const entry = { text: message, ts: Date.now(), from: 'admin', date: nowIST() };
   // Write both node names — the app reads `broadcasts`, older builds read `broadcast`.
   const key = db.ref('broadcasts').push().key;
@@ -3204,9 +3248,9 @@ async function handleBroadcast(message) {
 const ALLMAIL = { job: null };
 const ALLMAIL_GAP_MS = Number(process.env.ALLMAIL_GAP_MS || 700);
 async function allMailRecipients() {
-  const snap = await db.ref('users').once('value');
+  const snap = await userScan();
   const seen = new Set(), list = [];
-  snap.forEach(c => {
+  await snap.forEach(c => {
     const u = c.val() || {}, e = String(u.email || u.profile?.email || '').trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) || seen.has(e) || u.banned === true || u.frozen === true) return;
     seen.add(e); list.push({ fuid: c.key, email: e, name: u.profile?.nickname || u.name || '' });
@@ -3327,10 +3371,6 @@ async function handleUpdate(upd) {
     if (am) { ASK = null; return allMailPrompt((am[1] || '').trim()).catch(e => tgSend(bad(e.message))); } }
   if (/^\/allmailstop(?:@\S+)?\s*$/i.test(text)) { ASK = null; if (!ALLMAIL.job) return tgSend('No email sending in progress.'); ALLMAIL.job.stop = true; return tgSend('⏹ Stopping — no more emails will be sent.'); }
   if (/^\/activeusers?(?:@\S+)?\s*$/i.test(text)) { ASK = null; return handleActiveUsers().catch(e => tgSend(bad(e.message))); }
-  if (/^\/imgstats?(?:@\S+)?\s*$/i.test(text)) { ASK = null; return imgStats().catch(e => tgSend(bad(e.message))); }
-  { const pi = text.match(/^\/pruneimg(?:@\S+)?\s+(\d{1,3})(?:\s+(yes))?\s*$/i);
-    if (pi) { ASK = null; return pruneImgs(Math.max(1, +pi[1]), !!pi[2]).catch(e => tgSend(bad(e.message))); }
-    if (/^\/pruneimg\b/i.test(text)) return tgSend('Use: `/pruneimg DAYS` (preview) then `/pruneimg DAYS yes` (apply)'); }
   if (/^\/today(?:@\S+)?\s*$/i.test(text)) { ASK = null; return handleToday().catch(e => tgSend(bad(e.message))); }
   { const mt = text.match(/^\/mailtest(?:@\S+)?(?:\s+(\S+))?\s*$/i);
     if (mt) { ASK = null; return mailTestCmd(mt[1]).catch(e => tgSend(bad(e.message))); } }
@@ -3722,6 +3762,35 @@ const ADMIN_LOGIN = db ? createAdminLogin({
 }) : null;
 const app = express();
 // SAFE-FIX: big bodies only where photos are uploaded; everything else is capped at 2 MB.
+// <MEMORY_SAFE_MEDIA_GATE>
+// Queue photo requests BEFORE parsing: two 15 MB bodies, not many at once.
+let mediaActive = 0;
+const mediaWaiting = [];
+function mediaGate(req, res, next) {
+  if (!/photo|image|upload|kyc|support|fetchFile/i.test(req.path)) return next();
+  const ticket = { started: false, finished: false, start: null };
+  const drain = () => {
+    while (mediaActive < 2 && mediaWaiting.length) {
+      const item = mediaWaiting.shift();
+      if (!item.finished) item.start();
+    }
+  };
+  const finish = () => {
+    if (ticket.finished) return;
+    ticket.finished = true;
+    if (ticket.started) mediaActive--;
+    else { const i = mediaWaiting.indexOf(ticket); if (i >= 0) mediaWaiting.splice(i, 1); }
+    res.removeListener('finish', finish); res.removeListener('close', finish);
+    req.removeListener('aborted', finish);
+    drain();
+  };
+  ticket.start = () => { ticket.started = true; mediaActive++; next(); };
+  res.once('finish', finish); res.once('close', finish); req.once('aborted', finish);
+  if (mediaActive < 2) ticket.start(); else mediaWaiting.push(ticket);
+}
+app.use(mediaGate);
+// </MEMORY_SAFE_MEDIA_GATE>
+
 const _jsonBig = express.json({ limit: '15mb' });
 const _jsonSmall = express.json({ limit: '2mb' });
 app.use((req, res, next) => (/photo|image|upload|kyc|support/i.test(req.path) ? _jsonBig : _jsonSmall)(req, res, next));
@@ -3814,10 +3883,10 @@ if (fs.existsSync(PUBLIC_DIR)) {
 }
 
 
-app.get('/health', (_req, res) => { const m = process.memoryUsage(); res.json({
+app.get('/health', (_req, res) => res.json({
   ok: true, instance: INSTANCE_ID, uptimeMs: Date.now() - BOT_START_TIME, ts: nowIST(),
-  rssMB: Math.round(m.rss / 1048576), heapMB: Math.round(m.heapUsed / 1048576),
-}); });
+  memoryMB: Object.fromEntries(Object.entries(process.memoryUsage()).map(([k, v]) => [k, Math.round(v / 1048576)])),
+}));
 
 // ════════════════════════════════════════════════════════════════════
 // V43 P2P — clean bot messages + reply-tag chat routing
@@ -4728,78 +4797,6 @@ tgFetch('setMyCommands', { commands: [
   { command: 'mailtest', description: 'Send a test email: /mailtest you@mail.com' },
 ] }).catch(() => {});
 
-// ════════════════════════════════════════════════════════════════════
-// MEMORY GUARD — Render free = 512 MB. The `users` listeners keep the whole users
-// tree in RAM, and chat/support photos are base64 strings inside that tree.
-//   /imgstats                 → how much RAM-heavy image data sits where
-//   /pruneimg DAYS            → preview: old chat/support photos that would be trimmed
-//   /pruneimg DAYS yes        → trim them (text stays, photo becomes an "Image expired" tile)
-// KYC documents (Aadhaar/PAN) are NEVER touched.
-// ════════════════════════════════════════════════════════════════════
-const _mb = (n) => (n / 1048576).toFixed(1);
-function memLine() { const m = process.memoryUsage(); return `rss=${_mb(m.rss)}MB heap=${_mb(m.heapUsed)}/${_mb(m.heapTotal)}MB ext=${_mb(m.external)}MB`; }
-setInterval(() => {
-  log('MEM', memLine());
-  if (process.memoryUsage().rss > 430 * 1048576 && typeof global.gc === 'function') global.gc();
-}, 120_000).unref?.();
-
-const IMG_MIN_CHARS = 5000;
-const IMG_PLACEHOLDER = 'data:image/svg+xml;base64,' + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="240" height="120"><rect width="100%" height="100%" fill="#2b2f36"/><text x="50%" y="50%" fill="#9aa0a6" font-family="sans-serif" font-size="14" text-anchor="middle" dominant-baseline="middle">Image expired</text></svg>').toString('base64');
-/** Collect every big base64 image string under a snapshot node: { path, bytes, ts }. */
-function walkImgs(snap, path, ts, out) {
-  snap.forEach(c => {
-    const p = path + '/' + c.key;
-    if (c.hasChildren()) {
-      const t = Number(c.child('ts').val()) || Number(c.child('time').val()) || ts;
-      walkImgs(c, p, t, out);
-    } else {
-      const v = c.val();
-      if (typeof v === 'string' && v.length > IMG_MIN_CHARS && v.startsWith('data:image')) out.push({ path: p, bytes: v.length, ts });
-    }
-  });
-}
-async function imgStats() {
-  const snap = await db.ref('users').once('value');
-  const by = {}; let users = 0;
-  snap.forEach(u => {
-    users++;
-    u.forEach(top => {
-      const out = [];
-      if (top.hasChildren()) walkImgs(top, '', 0, out);
-      else { const v = top.val(); if (typeof v === 'string' && v.length > IMG_MIN_CHARS && v.startsWith('data:image')) out.push({ bytes: v.length }); }
-      if (!out.length) return;
-      const b = by[top.key] || (by[top.key] = { n: 0, bytes: 0 });
-      for (const o of out) { b.n++; b.bytes += o.bytes; }
-    });
-  });
-  const rows = Object.entries(by).sort((a, b) => b[1].bytes - a[1].bytes).slice(0, 8).map(([k, v]) => [`🖼 ${k}`, `${v.n} img · ${_mb(v.bytes)} MB`]);
-  const total = Object.values(by).reduce((s, v) => s + v.bytes, 0);
-  await tgSend(card('🧠 MEMORY / IMAGE STATS', [['Users', users], ['Process', memLine()], ['Base64 images in users', `${_mb(total)} MB`], ...rows],
-    'Chats/support photos can be trimmed with /pruneimg DAYS. KYC is never touched.'));
-}
-async function pruneImgs(days, apply) {
-  const cutoff = Date.now() - days * 86_400_000;
-  const snap = await db.ref('users').once('value');
-  const upd = {}; let n = 0, bytes = 0;
-  snap.forEach(u => {
-    for (const top of ['chats', 'support']) {
-      const c = u.child(top); if (!c.exists() || !c.hasChildren()) continue;
-      const out = []; walkImgs(c, `users/${u.key}/${top}`, 0, out);
-      for (const o of out) if (o.ts && o.ts < cutoff) { upd[o.path] = IMG_PLACEHOLDER; n++; bytes += o.bytes; }   // unknown age → kept
-    }
-  });
-  if (!n) return tgSend(`✅ No chat/support photos older than ${days} day(s).`);
-  if (!apply) return tgSend(card('🧹 PRUNE PREVIEW', [['Older than', `${days} day(s)`], ['Photos', n], ['Frees ≈', `${_mb(bytes)} MB`]], `Run \`/pruneimg ${days} yes\` to apply.`));
-  const keys = Object.keys(upd); let done = 0;
-  for (let i = 0; i < keys.length; i += 50) {
-    const part = {}; for (const k of keys.slice(i, i + 50)) part[k] = upd[k];
-    await db.ref().update(part); done += Object.keys(part).length;
-    await new Promise(r => setTimeout(r, 400));
-  }
-  log('MEM', `pruned ${done} images (~${_mb(bytes)}MB) older than ${days}d`);
-  return tgSend(card('🧹 PRUNED', [['Photos trimmed', done], ['Freed ≈', `${_mb(bytes)} MB`], ['Process', memLine()]], 'Memory drops after the next restart / GC.'));
-}
-
 // Self-ping to keep Render free tier awake
 if (RENDER_URL) {
   setInterval(() => {
@@ -4817,6 +4814,7 @@ if (RENDER_URL) {
     return;
   }
   await claimInstanceLock();
+  userPollLoop().catch(e => log('USER', `watcher failed: ${e.message}`));
   await dropWebhook('boot');            // guarantees getUpdates can run
   lastUpdateId = await loadLastUpdateId();
   if(SUPPORT_ENABLED){await supLoadActive();supportPollLoop().catch(e=>log('SUP',`Customer-care stopped: ${e.message}`));}
