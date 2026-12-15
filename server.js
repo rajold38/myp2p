@@ -4725,6 +4725,65 @@ if (RENDER_URL) {
 }
 
 // ════════════════════════════════════════════════════════════════════
+// SLIM JOB — frees Firebase storage AND server RAM.
+// Photos are stored as base64 text inside users/{fuid}/chats/** and users/{fuid}/support/msgs.
+// The users/* listeners keep that whole tree in memory, so old photos are what fills Render's RAM.
+// Only the photo payload of OLD messages is removed (message text, order, history stay untouched).
+//   SLIM_CHAT_IMG_DAYS    (default 3)  — P2P chat photos older than this are removed (a trade lasts ≤ 12h)
+//   SLIM_SUPPORT_IMG_DAYS (default 7)  — customer-care photos older than this are removed
+//   SLIM_DISABLED=1                    — switch the job off
+// ════════════════════════════════════════════════════════════════════
+const SLIM_CHAT_DAYS = Math.max(1, Number(process.env.SLIM_CHAT_IMG_DAYS || 3));
+const SLIM_SUP_DAYS = Math.max(1, Number(process.env.SLIM_SUPPORT_IMG_DAYS || 7));
+const SLIM_MAX_USERS = 300;
+let slimBusy = false;
+async function slimRun() {
+  if (!db || process.env.SLIM_DISABLED === '1' || slimBusy) return;
+  slimBusy = true;
+  try {
+    if (!(await amIActive())) return;
+    const now = Date.now(), chatCut = now - SLIM_CHAT_DAYS * 86400_000, supCut = now - SLIM_SUP_DAYS * 86400_000;
+    let jobs = [], nChat = 0, nSup = 0;
+    {
+      const snap = await db.ref('users').once('value');
+      snap.forEach(c => {
+        const fuid = c.key, upd = {};
+        c.child('chats').forEach(ch => {
+          ch.child('messages').forEach(m => {
+            if (m.hasChild('imageBase64') && Number(m.child('ts').val() || 0) < chatCut) {
+              const base = `users/${fuid}/chats/${ch.key}/messages/${m.key}`, t = m.child('text').val();
+              upd[`${base}/imageBase64`] = null; upd[`${base}/kind`] = null;
+              upd[`${base}/text`] = (t ? String(t) + ' ' : '') + '📷 [photo expired]';
+              nChat++;
+            }
+          });
+        });
+        c.child('support/msgs').forEach(m => {
+          if (m.hasChild('img') && Number(m.child('ts').val() || 0) < supCut) {
+            const base = `users/${fuid}/support/msgs/${m.key}`, t = m.child('text').val();
+            upd[`${base}/img`] = null;
+            upd[`${base}/text`] = t ? String(t) : '📷 [photo expired]';
+            nSup++;
+          }
+        });
+        if (Object.keys(upd).length && jobs.length < SLIM_MAX_USERS) jobs.push(upd);
+      });
+    }
+    for (const upd of jobs) {
+      if (!(await amIActive())) break;
+      try { await db.ref().update(upd); } catch (e) { log('SLIM', `update err ${e.message}`); }
+      await new Promise(r => setTimeout(r, 400));   // gentle: the users listeners run once per touched user
+    }
+    log('SLIM', `chat photos=${nChat} support photos=${nSup} users=${jobs.length}`);
+  } catch (e) { log('SLIM', `err ${e.message}`); }
+  finally { slimBusy = false; }
+}
+function startSlimJob() {
+  setTimeout(() => { slimRun(); }, 3 * 60_000);
+  setInterval(() => { slimRun(); }, 6 * 3600_000);
+}
+
+// ════════════════════════════════════════════════════════════════════
 // BOOT
 // ════════════════════════════════════════════════════════════════════
 (async () => {
@@ -4743,6 +4802,7 @@ if (RENDER_URL) {
   await sendMenu().catch(() => {});
   setInterval(() => { dailySummaryTick(); }, 5 * 60_000);
   setInterval(() => { beatInstanceLock(); }, 20_000);
+  startSlimJob();
   startAutoDepositJobs();
   startPollWatchdog();
   pollLoop().catch(e => {
