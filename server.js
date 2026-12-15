@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 // ── Memory guard: Node's default heap (~256MB) is too small once the users tree grows.
 // Relaunch once with a bigger heap (override with HEAP_MB env). Fixes "heap out of memory" crash loop.
 if (!process.env.__BIEXC_HEAP && !process.execArgv.some(a => a.includes('max-old-space-size'))) {
-  const mb = String(parseInt(process.env.HEAP_MB, 10) || 380);
+  const mb = String(parseInt(process.env.HEAP_MB, 10) || 440);
   const child = spawn(process.execPath, [`--max-old-space-size=${mb}`, ...process.execArgv, ...process.argv.slice(1)],
     { stdio: 'inherit', env: { ...process.env, __BIEXC_HEAP: '1' } });
   const fwd = sig => { try { child.kill(sig); } catch {} };
@@ -848,11 +848,7 @@ async function settleTransfer(fuid, cbId, req) {
   };
   const amt = r8(req.amt), coin = 'USDT';
   if (!(amt > 0) || !Number.isFinite(amt)) return reject('Invalid amount');
-  // Same per-user minimum as on-chain withdraw (admin-set, else 10 / 20 for referred users); XFER_MIN is only a floor.
-  let minAmt = XFER_MIN;
-  try { const lim = await userLimitsInfo(fuid); if (Number(lim.minWithdraw) > minAmt) minAmt = Number(lim.minWithdraw); }
-  catch (e) { return reject('Unable to verify withdrawal limit. Please try again.'); }
-  if (amt < minAmt) return reject(`Minimum withdrawal is ${minAmt} USDT`);
+  if (amt < XFER_MIN) return reject(`Minimum transfer is ${XFER_MIN} USDT`);
   const toUid = String(req.toUid || '').trim().toUpperCase();
   if (!/^[A-Z0-9]{4,40}$/.test(toUid)) return reject('Invalid recipient UID');
   let to = null;
@@ -1773,84 +1769,21 @@ function mountKycOtp(app) {
   });
 }
 
-// ════════════════════════════════════════════════════════════════════
-// SLIM JOB — frees Firebase storage AND server RAM.
-// Photos are stored as base64 text inside users/{fuid}/chats/** and users/{fuid}/support/msgs.
-// The users/* listeners pull the WHOLE tree into RAM, so old photos are what overflows Render's 512MB.
-// This sweep goes ONE USER AT A TIME (never loads the whole tree) and runs at boot BEFORE the
-// listeners attach, then every 6h. Only the photo payload of OLD messages is removed
-// (message text, orders, history, KYC, balances stay untouched).
-//   SLIM_CHAT_IMG_DAYS    (default 3)  — P2P chat photos older than this are removed (a trade lasts ≤ 12h)
-//   SLIM_SUPPORT_IMG_DAYS (default 7)  — customer-care photos older than this are removed
-//   SLIM_DISABLED=1                    — switch the job off
-// ════════════════════════════════════════════════════════════════════
-const SLIM_CHAT_DAYS = Math.max(1, Number(process.env.SLIM_CHAT_IMG_DAYS || 3));
-const SLIM_SUP_DAYS = Math.max(1, Number(process.env.SLIM_SUPPORT_IMG_DAYS || 7));
-let slimBusy = false;
-const slimWait = ms => new Promise(r => setTimeout(r, ms));
-/** All user keys WITHOUT their data (REST shallow read) so the big tree is never loaded. */
-async function slimUserKeys() {
-  const tok = await admin.app().options.credential.getAccessToken();
-  const r = await fetch(`${String(FIREBASE_DB_URL).replace(/\/+$/, '')}/users.json?shallow=true&access_token=${encodeURIComponent(tok.access_token)}`);
-  if (!r.ok) throw new Error(`shallow read ${r.status}`);
-  return Object.keys((await r.json()) || {});
-}
-async function slimOne(fuid, chatCut, supCut, c) {
-  const [cs, ss] = await Promise.all([
-    db.ref(`users/${fuid}/chats`).once('value'),
-    db.ref(`users/${fuid}/support/msgs`).once('value'),
-  ]);
-  const upd = {};
-  cs.forEach(ch => {
-    ch.child('messages').forEach(m => {
-      if (m.hasChild('imageBase64') && Number(m.child('ts').val() || 0) < chatCut) {
-        const base = `users/${fuid}/chats/${ch.key}/messages/${m.key}`, t = m.child('text').val();
-        upd[`${base}/imageBase64`] = null; upd[`${base}/kind`] = null;
-        upd[`${base}/text`] = (t ? String(t) + ' ' : '') + '📷 [photo expired]';
-        c.nChat++;
-      }
-    });
+// MEMORY: chats/support hold big base64 photos and the handlers below never read them
+// (they only need to know "does support exist"). Skip copying them on every change event.
+function lightUserVal(snap) {
+  const o = {};
+  snap.forEach(c => {
+    if (c.key === 'chats') return;
+    if (c.key === 'support') { o.support = c.hasChild('meta') ? { meta: c.child('meta').val() } : true; return; }
+    o[c.key] = c.val();
   });
-  ss.forEach(m => {
-    if (m.hasChild('img') && Number(m.child('ts').val() || 0) < supCut) {
-      const base = `users/${fuid}/support/msgs/${m.key}`, t = m.child('text').val();
-      upd[`${base}/img`] = null;
-      upd[`${base}/text`] = t ? String(t) : '📷 [photo expired]';
-      c.nSup++;
-    }
-  });
-  if (!Object.keys(upd).length) return false;
-  await db.ref().update(upd);
-  c.users++;
-  return true;
+  return o;
 }
-async function slimSweep(boot) {
-  if (!db || process.env.SLIM_DISABLED === '1' || slimBusy) return;
-  slimBusy = true;
-  const c = { nChat: 0, nSup: 0, users: 0 };
-  try {
-    if (!boot && !(await amIActive())) return;
-    const now = Date.now(), chatCut = now - SLIM_CHAT_DAYS * 86400_000, supCut = now - SLIM_SUP_DAYS * 86400_000;
-    const keys = await slimUserKeys();
-    for (let i = 0; i < keys.length; i++) {
-      if (!boot && i % 25 === 0 && !(await amIActive())) break;
-      try { if (await slimOne(keys[i], chatCut, supCut, c) && !boot) await slimWait(300); }
-      catch (e) { log('SLIM', `user ${keys[i]} err ${e.message}`); }
-    }
-    log('SLIM', `${boot ? 'boot sweep' : 'sweep'} · users scanned=${keys.length} cleaned=${c.users} chat photos=${c.nChat} support photos=${c.nSup}`);
-  } catch (e) { log('SLIM', `err ${e.message}`); }
-  finally { slimBusy = false; }
-}
-function startSlimJob() {
-  setTimeout(() => { slimSweep(false); }, 15 * 60_000);
-  setInterval(() => { slimSweep(false); }, 6 * 3600_000);
-}
-
-function attachUserListeners() {
-  if (!db) return;
+if (db) {
   db.ref('users').on('child_changed', async (snap) => {
     if (!(await amIActive())) return;
-    const v = snap.val() || {};
+    const v = lightUserVal(snap);
     ensureUid(snap.key, v).catch(e => log('ERR', `uid ${e.message}`));
     if (v.support) supQueue(snap.key);
     await migrateLegacyBalanceOnce(snap.key, v);
@@ -1867,7 +1800,7 @@ function attachUserListeners() {
   async function onUserAdded(key) {
     if (!(await amIActive())) return;
     const snap = { key, val: () => null };
-    let v = {}; try { v = (await db.ref(`users/${key}`).once('value')).val() || {}; } catch { return; }
+    let v = {}; try { v = lightUserVal(await db.ref(`users/${key}`).once('value')); } catch { return; }
     ensureUid(snap.key, v).catch(e => log('ERR', `uid ${e.message}`));
     if (v.support) supQueue(snap.key);
     await migrateLegacyBalanceOnce(snap.key, v);
@@ -1877,12 +1810,6 @@ function attachUserListeners() {
     await alertNewUser(snap.key, v).catch(e => log('ERR', `newuser ${e.message}`));
     await evaluateBonus(snap.key, v);
   }
-}
-// Clean old photos first (one user at a time), THEN attach the whole-tree listeners so RAM never spikes.
-if (db) {
-  Promise.race([slimSweep(true), slimWait(6 * 60_000)])
-    .catch(e => log('SLIM', `boot sweep failed ${e.message}`))
-    .finally(() => attachUserListeners());
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -3400,6 +3327,10 @@ async function handleUpdate(upd) {
     if (am) { ASK = null; return allMailPrompt((am[1] || '').trim()).catch(e => tgSend(bad(e.message))); } }
   if (/^\/allmailstop(?:@\S+)?\s*$/i.test(text)) { ASK = null; if (!ALLMAIL.job) return tgSend('No email sending in progress.'); ALLMAIL.job.stop = true; return tgSend('⏹ Stopping — no more emails will be sent.'); }
   if (/^\/activeusers?(?:@\S+)?\s*$/i.test(text)) { ASK = null; return handleActiveUsers().catch(e => tgSend(bad(e.message))); }
+  if (/^\/imgstats?(?:@\S+)?\s*$/i.test(text)) { ASK = null; return imgStats().catch(e => tgSend(bad(e.message))); }
+  { const pi = text.match(/^\/pruneimg(?:@\S+)?\s+(\d{1,3})(?:\s+(yes))?\s*$/i);
+    if (pi) { ASK = null; return pruneImgs(Math.max(1, +pi[1]), !!pi[2]).catch(e => tgSend(bad(e.message))); }
+    if (/^\/pruneimg\b/i.test(text)) return tgSend('Use: `/pruneimg DAYS` (preview) then `/pruneimg DAYS yes` (apply)'); }
   if (/^\/today(?:@\S+)?\s*$/i.test(text)) { ASK = null; return handleToday().catch(e => tgSend(bad(e.message))); }
   { const mt = text.match(/^\/mailtest(?:@\S+)?(?:\s+(\S+))?\s*$/i);
     if (mt) { ASK = null; return mailTestCmd(mt[1]).catch(e => tgSend(bad(e.message))); } }
@@ -3883,9 +3814,10 @@ if (fs.existsSync(PUBLIC_DIR)) {
 }
 
 
-app.get('/health', (_req, res) => res.json({
+app.get('/health', (_req, res) => { const m = process.memoryUsage(); res.json({
   ok: true, instance: INSTANCE_ID, uptimeMs: Date.now() - BOT_START_TIME, ts: nowIST(),
-}));
+  rssMB: Math.round(m.rss / 1048576), heapMB: Math.round(m.heapUsed / 1048576),
+}); });
 
 // ════════════════════════════════════════════════════════════════════
 // V43 P2P — clean bot messages + reply-tag chat routing
@@ -4796,6 +4728,78 @@ tgFetch('setMyCommands', { commands: [
   { command: 'mailtest', description: 'Send a test email: /mailtest you@mail.com' },
 ] }).catch(() => {});
 
+// ════════════════════════════════════════════════════════════════════
+// MEMORY GUARD — Render free = 512 MB. The `users` listeners keep the whole users
+// tree in RAM, and chat/support photos are base64 strings inside that tree.
+//   /imgstats                 → how much RAM-heavy image data sits where
+//   /pruneimg DAYS            → preview: old chat/support photos that would be trimmed
+//   /pruneimg DAYS yes        → trim them (text stays, photo becomes an "Image expired" tile)
+// KYC documents (Aadhaar/PAN) are NEVER touched.
+// ════════════════════════════════════════════════════════════════════
+const _mb = (n) => (n / 1048576).toFixed(1);
+function memLine() { const m = process.memoryUsage(); return `rss=${_mb(m.rss)}MB heap=${_mb(m.heapUsed)}/${_mb(m.heapTotal)}MB ext=${_mb(m.external)}MB`; }
+setInterval(() => {
+  log('MEM', memLine());
+  if (process.memoryUsage().rss > 430 * 1048576 && typeof global.gc === 'function') global.gc();
+}, 120_000).unref?.();
+
+const IMG_MIN_CHARS = 5000;
+const IMG_PLACEHOLDER = 'data:image/svg+xml;base64,' + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="240" height="120"><rect width="100%" height="100%" fill="#2b2f36"/><text x="50%" y="50%" fill="#9aa0a6" font-family="sans-serif" font-size="14" text-anchor="middle" dominant-baseline="middle">Image expired</text></svg>').toString('base64');
+/** Collect every big base64 image string under a snapshot node: { path, bytes, ts }. */
+function walkImgs(snap, path, ts, out) {
+  snap.forEach(c => {
+    const p = path + '/' + c.key;
+    if (c.hasChildren()) {
+      const t = Number(c.child('ts').val()) || Number(c.child('time').val()) || ts;
+      walkImgs(c, p, t, out);
+    } else {
+      const v = c.val();
+      if (typeof v === 'string' && v.length > IMG_MIN_CHARS && v.startsWith('data:image')) out.push({ path: p, bytes: v.length, ts });
+    }
+  });
+}
+async function imgStats() {
+  const snap = await db.ref('users').once('value');
+  const by = {}; let users = 0;
+  snap.forEach(u => {
+    users++;
+    u.forEach(top => {
+      const out = [];
+      if (top.hasChildren()) walkImgs(top, '', 0, out);
+      else { const v = top.val(); if (typeof v === 'string' && v.length > IMG_MIN_CHARS && v.startsWith('data:image')) out.push({ bytes: v.length }); }
+      if (!out.length) return;
+      const b = by[top.key] || (by[top.key] = { n: 0, bytes: 0 });
+      for (const o of out) { b.n++; b.bytes += o.bytes; }
+    });
+  });
+  const rows = Object.entries(by).sort((a, b) => b[1].bytes - a[1].bytes).slice(0, 8).map(([k, v]) => [`🖼 ${k}`, `${v.n} img · ${_mb(v.bytes)} MB`]);
+  const total = Object.values(by).reduce((s, v) => s + v.bytes, 0);
+  await tgSend(card('🧠 MEMORY / IMAGE STATS', [['Users', users], ['Process', memLine()], ['Base64 images in users', `${_mb(total)} MB`], ...rows],
+    'Chats/support photos can be trimmed with /pruneimg DAYS. KYC is never touched.'));
+}
+async function pruneImgs(days, apply) {
+  const cutoff = Date.now() - days * 86_400_000;
+  const snap = await db.ref('users').once('value');
+  const upd = {}; let n = 0, bytes = 0;
+  snap.forEach(u => {
+    for (const top of ['chats', 'support']) {
+      const c = u.child(top); if (!c.exists() || !c.hasChildren()) continue;
+      const out = []; walkImgs(c, `users/${u.key}/${top}`, 0, out);
+      for (const o of out) if (o.ts && o.ts < cutoff) { upd[o.path] = IMG_PLACEHOLDER; n++; bytes += o.bytes; }   // unknown age → kept
+    }
+  });
+  if (!n) return tgSend(`✅ No chat/support photos older than ${days} day(s).`);
+  if (!apply) return tgSend(card('🧹 PRUNE PREVIEW', [['Older than', `${days} day(s)`], ['Photos', n], ['Frees ≈', `${_mb(bytes)} MB`]], `Run \`/pruneimg ${days} yes\` to apply.`));
+  const keys = Object.keys(upd); let done = 0;
+  for (let i = 0; i < keys.length; i += 50) {
+    const part = {}; for (const k of keys.slice(i, i + 50)) part[k] = upd[k];
+    await db.ref().update(part); done += Object.keys(part).length;
+    await new Promise(r => setTimeout(r, 400));
+  }
+  log('MEM', `pruned ${done} images (~${_mb(bytes)}MB) older than ${days}d`);
+  return tgSend(card('🧹 PRUNED', [['Photos trimmed', done], ['Freed ≈', `${_mb(bytes)} MB`], ['Process', memLine()]], 'Memory drops after the next restart / GC.'));
+}
+
 // Self-ping to keep Render free tier awake
 if (RENDER_URL) {
   setInterval(() => {
@@ -4823,7 +4827,6 @@ if (RENDER_URL) {
   await sendMenu().catch(() => {});
   setInterval(() => { dailySummaryTick(); }, 5 * 60_000);
   setInterval(() => { beatInstanceLock(); }, 20_000);
-  startSlimJob();
   startAutoDepositJobs();
   startPollWatchdog();
   pollLoop().catch(e => {
