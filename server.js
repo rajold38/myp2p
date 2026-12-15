@@ -848,7 +848,11 @@ async function settleTransfer(fuid, cbId, req) {
   };
   const amt = r8(req.amt), coin = 'USDT';
   if (!(amt > 0) || !Number.isFinite(amt)) return reject('Invalid amount');
-  if (amt < XFER_MIN) return reject(`Minimum transfer is ${XFER_MIN} USDT`);
+  // Same per-user minimum as on-chain withdraw (admin-set, else 10 / 20 for referred users); XFER_MIN is only a floor.
+  let minAmt = XFER_MIN;
+  try { const lim = await userLimitsInfo(fuid); if (Number(lim.minWithdraw) > minAmt) minAmt = Number(lim.minWithdraw); }
+  catch (e) { return reject('Unable to verify withdrawal limit. Please try again.'); }
+  if (amt < minAmt) return reject(`Minimum withdrawal is ${minAmt} USDT`);
   const toUid = String(req.toUid || '').trim().toUpperCase();
   if (!/^[A-Z0-9]{4,40}$/.test(toUid)) return reject('Invalid recipient UID');
   let to = null;
