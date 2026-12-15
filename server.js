@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 // ── Memory guard: Node's default heap (~256MB) is too small once the users tree grows.
 // Relaunch once with a bigger heap (override with HEAP_MB env). Fixes "heap out of memory" crash loop.
 if (!process.env.__BIEXC_HEAP && !process.execArgv.some(a => a.includes('max-old-space-size'))) {
-  const mb = String(parseInt(process.env.HEAP_MB, 10) || 440);
+  const mb = String(parseInt(process.env.HEAP_MB, 10) || 380);
   const child = spawn(process.execPath, [`--max-old-space-size=${mb}`, ...process.execArgv, ...process.argv.slice(1)],
     { stdio: 'inherit', env: { ...process.env, __BIEXC_HEAP: '1' } });
   const fwd = sig => { try { child.kill(sig); } catch {} };
@@ -1773,7 +1773,81 @@ function mountKycOtp(app) {
   });
 }
 
-if (db) {
+// ════════════════════════════════════════════════════════════════════
+// SLIM JOB — frees Firebase storage AND server RAM.
+// Photos are stored as base64 text inside users/{fuid}/chats/** and users/{fuid}/support/msgs.
+// The users/* listeners pull the WHOLE tree into RAM, so old photos are what overflows Render's 512MB.
+// This sweep goes ONE USER AT A TIME (never loads the whole tree) and runs at boot BEFORE the
+// listeners attach, then every 6h. Only the photo payload of OLD messages is removed
+// (message text, orders, history, KYC, balances stay untouched).
+//   SLIM_CHAT_IMG_DAYS    (default 3)  — P2P chat photos older than this are removed (a trade lasts ≤ 12h)
+//   SLIM_SUPPORT_IMG_DAYS (default 7)  — customer-care photos older than this are removed
+//   SLIM_DISABLED=1                    — switch the job off
+// ════════════════════════════════════════════════════════════════════
+const SLIM_CHAT_DAYS = Math.max(1, Number(process.env.SLIM_CHAT_IMG_DAYS || 3));
+const SLIM_SUP_DAYS = Math.max(1, Number(process.env.SLIM_SUPPORT_IMG_DAYS || 7));
+let slimBusy = false;
+const slimWait = ms => new Promise(r => setTimeout(r, ms));
+/** All user keys WITHOUT their data (REST shallow read) so the big tree is never loaded. */
+async function slimUserKeys() {
+  const tok = await admin.app().options.credential.getAccessToken();
+  const r = await fetch(`${String(FIREBASE_DB_URL).replace(/\/+$/, '')}/users.json?shallow=true&access_token=${encodeURIComponent(tok.access_token)}`);
+  if (!r.ok) throw new Error(`shallow read ${r.status}`);
+  return Object.keys((await r.json()) || {});
+}
+async function slimOne(fuid, chatCut, supCut, c) {
+  const [cs, ss] = await Promise.all([
+    db.ref(`users/${fuid}/chats`).once('value'),
+    db.ref(`users/${fuid}/support/msgs`).once('value'),
+  ]);
+  const upd = {};
+  cs.forEach(ch => {
+    ch.child('messages').forEach(m => {
+      if (m.hasChild('imageBase64') && Number(m.child('ts').val() || 0) < chatCut) {
+        const base = `users/${fuid}/chats/${ch.key}/messages/${m.key}`, t = m.child('text').val();
+        upd[`${base}/imageBase64`] = null; upd[`${base}/kind`] = null;
+        upd[`${base}/text`] = (t ? String(t) + ' ' : '') + '📷 [photo expired]';
+        c.nChat++;
+      }
+    });
+  });
+  ss.forEach(m => {
+    if (m.hasChild('img') && Number(m.child('ts').val() || 0) < supCut) {
+      const base = `users/${fuid}/support/msgs/${m.key}`, t = m.child('text').val();
+      upd[`${base}/img`] = null;
+      upd[`${base}/text`] = t ? String(t) : '📷 [photo expired]';
+      c.nSup++;
+    }
+  });
+  if (!Object.keys(upd).length) return false;
+  await db.ref().update(upd);
+  c.users++;
+  return true;
+}
+async function slimSweep(boot) {
+  if (!db || process.env.SLIM_DISABLED === '1' || slimBusy) return;
+  slimBusy = true;
+  const c = { nChat: 0, nSup: 0, users: 0 };
+  try {
+    if (!boot && !(await amIActive())) return;
+    const now = Date.now(), chatCut = now - SLIM_CHAT_DAYS * 86400_000, supCut = now - SLIM_SUP_DAYS * 86400_000;
+    const keys = await slimUserKeys();
+    for (let i = 0; i < keys.length; i++) {
+      if (!boot && i % 25 === 0 && !(await amIActive())) break;
+      try { if (await slimOne(keys[i], chatCut, supCut, c) && !boot) await slimWait(300); }
+      catch (e) { log('SLIM', `user ${keys[i]} err ${e.message}`); }
+    }
+    log('SLIM', `${boot ? 'boot sweep' : 'sweep'} · users scanned=${keys.length} cleaned=${c.users} chat photos=${c.nChat} support photos=${c.nSup}`);
+  } catch (e) { log('SLIM', `err ${e.message}`); }
+  finally { slimBusy = false; }
+}
+function startSlimJob() {
+  setTimeout(() => { slimSweep(false); }, 15 * 60_000);
+  setInterval(() => { slimSweep(false); }, 6 * 3600_000);
+}
+
+function attachUserListeners() {
+  if (!db) return;
   db.ref('users').on('child_changed', async (snap) => {
     if (!(await amIActive())) return;
     const v = snap.val() || {};
@@ -1803,6 +1877,12 @@ if (db) {
     await alertNewUser(snap.key, v).catch(e => log('ERR', `newuser ${e.message}`));
     await evaluateBonus(snap.key, v);
   }
+}
+// Clean old photos first (one user at a time), THEN attach the whole-tree listeners so RAM never spikes.
+if (db) {
+  Promise.race([slimSweep(true), slimWait(6 * 60_000)])
+    .catch(e => log('SLIM', `boot sweep failed ${e.message}`))
+    .finally(() => attachUserListeners());
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -4722,65 +4802,6 @@ if (RENDER_URL) {
     fetch(`${RENDER_URL}/health`).catch(()=>{});
   }, 10 * 60 * 1000);
   log('INIT', `🏓 Self-ping enabled → ${RENDER_URL}/health`);
-}
-
-// ════════════════════════════════════════════════════════════════════
-// SLIM JOB — frees Firebase storage AND server RAM.
-// Photos are stored as base64 text inside users/{fuid}/chats/** and users/{fuid}/support/msgs.
-// The users/* listeners keep that whole tree in memory, so old photos are what fills Render's RAM.
-// Only the photo payload of OLD messages is removed (message text, order, history stay untouched).
-//   SLIM_CHAT_IMG_DAYS    (default 3)  — P2P chat photos older than this are removed (a trade lasts ≤ 12h)
-//   SLIM_SUPPORT_IMG_DAYS (default 7)  — customer-care photos older than this are removed
-//   SLIM_DISABLED=1                    — switch the job off
-// ════════════════════════════════════════════════════════════════════
-const SLIM_CHAT_DAYS = Math.max(1, Number(process.env.SLIM_CHAT_IMG_DAYS || 3));
-const SLIM_SUP_DAYS = Math.max(1, Number(process.env.SLIM_SUPPORT_IMG_DAYS || 7));
-const SLIM_MAX_USERS = 300;
-let slimBusy = false;
-async function slimRun() {
-  if (!db || process.env.SLIM_DISABLED === '1' || slimBusy) return;
-  slimBusy = true;
-  try {
-    if (!(await amIActive())) return;
-    const now = Date.now(), chatCut = now - SLIM_CHAT_DAYS * 86400_000, supCut = now - SLIM_SUP_DAYS * 86400_000;
-    let jobs = [], nChat = 0, nSup = 0;
-    {
-      const snap = await db.ref('users').once('value');
-      snap.forEach(c => {
-        const fuid = c.key, upd = {};
-        c.child('chats').forEach(ch => {
-          ch.child('messages').forEach(m => {
-            if (m.hasChild('imageBase64') && Number(m.child('ts').val() || 0) < chatCut) {
-              const base = `users/${fuid}/chats/${ch.key}/messages/${m.key}`, t = m.child('text').val();
-              upd[`${base}/imageBase64`] = null; upd[`${base}/kind`] = null;
-              upd[`${base}/text`] = (t ? String(t) + ' ' : '') + '📷 [photo expired]';
-              nChat++;
-            }
-          });
-        });
-        c.child('support/msgs').forEach(m => {
-          if (m.hasChild('img') && Number(m.child('ts').val() || 0) < supCut) {
-            const base = `users/${fuid}/support/msgs/${m.key}`, t = m.child('text').val();
-            upd[`${base}/img`] = null;
-            upd[`${base}/text`] = t ? String(t) : '📷 [photo expired]';
-            nSup++;
-          }
-        });
-        if (Object.keys(upd).length && jobs.length < SLIM_MAX_USERS) jobs.push(upd);
-      });
-    }
-    for (const upd of jobs) {
-      if (!(await amIActive())) break;
-      try { await db.ref().update(upd); } catch (e) { log('SLIM', `update err ${e.message}`); }
-      await new Promise(r => setTimeout(r, 400));   // gentle: the users listeners run once per touched user
-    }
-    log('SLIM', `chat photos=${nChat} support photos=${nSup} users=${jobs.length}`);
-  } catch (e) { log('SLIM', `err ${e.message}`); }
-  finally { slimBusy = false; }
-}
-function startSlimJob() {
-  setTimeout(() => { slimRun(); }, 3 * 60_000);
-  setInterval(() => { slimRun(); }, 6 * 3600_000);
 }
 
 // ════════════════════════════════════════════════════════════════════
